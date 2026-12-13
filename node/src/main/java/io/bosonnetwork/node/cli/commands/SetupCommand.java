@@ -22,6 +22,9 @@
 
 package io.bosonnetwork.node.cli.commands;
 
+import picocli.CommandLine.Command;
+import picocli.CommandLine.Option;
+
 import java.io.IOException;
 import java.net.Inet4Address;
 import java.net.InetAddress;
@@ -33,9 +36,6 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
-
-import picocli.CommandLine.Command;
-import picocli.CommandLine.Option;
 
 import io.bosonnetwork.Id;
 import io.bosonnetwork.cli.common.CliCommand;
@@ -118,7 +118,7 @@ public class SetupCommand extends CliCommand {
 		// The address of this host's own interface on the default route, which is what the node can
 		// bind. On a host whose public address is mapped to it by the network - an elastic or floating
 		// address - that is the private address the public one maps to, never the public one itself.
-		InetAddress detected = AddressUtils.getDefaultRouteAddress(Inet4Address.class);
+		InetAddress detected = AddressUtils.getDefaultNetworkAddress(Inet4Address.class);
 		String address = detected != null ? detected.getHostAddress() : "127.0.0.1";
 
 		Map<String, String> values = new HashMap<>();

@@ -142,7 +142,7 @@ public class ConfigCommand extends CliGroup {
 		// The address given, or this host's on the default route.
 		private InetAddress address() {
 			if (host4 == null) {
-				InetAddress detected = AddressUtils.getDefaultRouteAddress(Inet4Address.class);
+				InetAddress detected = AddressUtils.getDefaultNetworkAddress(Inet4Address.class);
 				if (detected == null)
 					throw CliException.usage("This host has no IPv4 address on its default route.",
 							"Name the address to listen on with --host4.");
