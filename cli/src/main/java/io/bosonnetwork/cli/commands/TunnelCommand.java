@@ -1,0 +1,542 @@
+/*
+ * Copyright (c) 2026 -      bosonnetwork.io
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+
+package io.bosonnetwork.cli.commands;
+
+import java.io.IOException;
+import java.nio.file.AccessDeniedException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+import picocli.CommandLine.Command;
+import picocli.CommandLine.Option;
+
+import io.bosonnetwork.Id;
+import io.bosonnetwork.cli.common.Causes;
+import io.bosonnetwork.cli.common.CliException;
+import io.bosonnetwork.cli.common.ErrorReporter;
+import io.bosonnetwork.cli.common.ExitCode;
+import io.bosonnetwork.cli.director.CliContext;
+import io.bosonnetwork.cli.director.DirectorCommand;
+import io.bosonnetwork.crypto.CryptoIdentity;
+import io.bosonnetwork.datachannel.ChannelException;
+import io.bosonnetwork.datachannel.DataChannelConfig;
+import io.bosonnetwork.datachannel.DataChannelManager;
+import io.bosonnetwork.datachannel.DhtSignalingChannel;
+import io.bosonnetwork.datachannel.IceServerProvider;
+import io.bosonnetwork.datachannel.tunnel.Tunnel;
+import io.bosonnetwork.datachannel.tunnel.TunnelAuthorizer;
+import io.bosonnetwork.datachannel.tunnel.TunnelDecision;
+import io.bosonnetwork.datachannel.tunnel.TunnelEndpoint;
+import io.bosonnetwork.datachannel.tunnel.TunnelMode;
+import io.bosonnetwork.datachannel.tunnel.TunnelPolicy;
+import io.bosonnetwork.datachannel.tunnel.TunnelRequest;
+import io.bosonnetwork.director.client.NodeStatus;
+import io.bosonnetwork.higgs.HiggsNode;
+import io.bosonnetwork.ice.IceAgent;
+import io.bosonnetwork.quiche.Quiche;
+import io.bosonnetwork.utils.ApplicationLock;
+
+/** Opens or answers peer-to-peer TCP tunnels using this machine's device identity. */
+@Command(name = "tunnel", description = {
+		"Open or answer a peer-to-peer TCP tunnel. Runs in the foreground until Ctrl+C.",
+		"Use --peer and --forward or --reverse to offer a tunnel. Use --answer with --allow-peer to wait for offers.",
+		"An answerer with no endpoint rules asks for approval on the terminal."})
+public class TunnelCommand extends DirectorCommand {
+	private static final int STOP_TIMEOUT_SECONDS = 30;
+	private static final int CLOSE_TIMEOUT_SECONDS = 10;
+	private static final DataChannelConfig CONFIG = DataChannelConfig.builder()
+			.connectTimeout(Duration.ofSeconds(90))
+			.offerAdmissionTimeout(Duration.ofSeconds(60))
+			.build();
+	private static final Pattern ENDPOINT = Pattern.compile(
+			"(?:([a-zA-Z0-9_.-]+)|\\[([0-9a-fA-F:.]+(?:%[a-zA-Z0-9_.-]+)?)\\]):([0-9]{1,5})");
+
+	@Option(names = "--offer", description = "Initiate a tunnel (the default).")
+	boolean offer;
+
+	@Option(names = "--answer", description = "Wait for tunnel offers from an allowed peer.")
+	boolean answer;
+
+	@Option(names = "--peer", paramLabel = "<device-id>", description = "Device to contact in offer mode.")
+	String peer;
+
+	@Option(names = "--allow-peer", paramLabel = "<device-id>", description = "Device allowed to offer in answer mode.")
+	String allowPeer;
+
+	@Option(names = "--forward", description = "Offer a tunnel from a local listener to a service on the remote side.")
+	boolean forward;
+
+	@Option(names = "--reverse", description = "Offer a tunnel from a remote listener to a service on this side.")
+	boolean reverse;
+
+	@Option(names = "--bind", paramLabel = "<host:port>", description = {
+			"The listener address. In forward mode it defaults to 127.0.0.1:0.",
+			"In reverse mode omit it to let the answerer choose. Port 0 requests an ephemeral port."})
+	String bind;
+
+	@Option(names = "--target", paramLabel = "<host:port>", description = {
+			"The upstream service. In forward mode omit it to let the answerer choose.",
+			"In reverse mode the target on this machine is required."})
+	String target;
+
+	@Option(names = "--allow-forward", paramLabel = "<host:port>", description = "Allow a forward target. Repeat for more.")
+	List<String> allowForward = new ArrayList<>();
+
+	@Option(names = "--allow-reverse", paramLabel = "<host:port>", description = "Allow a reverse bind. Repeat for more.")
+	List<String> allowReverse = new ArrayList<>();
+
+	@Override
+	protected void run() throws Exception {
+		TunnelOptions options = validateOptions();
+		CliContext context = context();
+		context.checkConnection();
+		Id userId = context.userId();
+		CryptoIdentity identity = new CryptoIdentity(context.deviceKey());
+		if (identity.getId().equals(options.remotePeer()))
+			throw CliException.usage("Choose another device as the tunnel peer.", "Use boson-cli dht id to check each device ID.");
+
+		checkNativeLibraries();
+		try (ApplicationLock lock = lock(identity.getId())) {
+			HiggsNode node = context.higgsNode();
+			try (DhtSignalingChannel signaling = new DhtSignalingChannel(context.vertx(), node, identity)) {
+				runTunnel(context, signaling, options, userId, identity);
+			} finally {
+				context.close();
+			}
+		}
+	}
+
+	private TunnelOptions validateOptions() {
+		if (offer && answer)
+			throw CliException.usage("Choose either --offer or --answer.", null);
+
+		if (answer) {
+			if (peer != null)
+				throw CliException.usage("--peer is for offer mode.", "Use --answer --allow-peer <device-id>.");
+			if (forward || reverse || bind != null || target != null)
+				throw CliException.usage("--forward, --reverse, --bind and --target are offer options.", null);
+			Id allowed = parsePeer(allowPeer, "--allow-peer");
+			TunnelPolicy.Builder policy = TunnelPolicy.builder();
+			for (String endpoint : allowForward)
+				policy.allowForward(allowed, parseEndpoint(endpoint, false, "--allow-forward"));
+			for (String endpoint : allowReverse)
+				policy.allowReverse(allowed, parseEndpoint(endpoint, true, "--allow-reverse"));
+			boolean preset = !allowForward.isEmpty() || !allowReverse.isEmpty();
+			if (!preset && (output().isJson() || !terminal().isInteractive()))
+				throw CliException.usage("Interactive tunnel authorization requires a terminal.",
+						"Supply --allow-forward or --allow-reverse for a non-interactive or JSON run.");
+			return new TunnelOptions(allowed, null, null, null, preset ? policy.build() : null);
+		}
+
+		if (allowPeer != null)
+			throw CliException.usage("--allow-peer requires --answer.", null);
+		if (!allowForward.isEmpty() || !allowReverse.isEmpty())
+			throw CliException.usage("--allow-forward and --allow-reverse require --answer.", null);
+		Id remote = parsePeer(peer, "--peer");
+		if (forward == reverse)
+			throw CliException.usage("Choose exactly one of --forward and --reverse.", null);
+		if (reverse && target == null)
+			throw CliException.usage("A reverse offer requires --target <host:port>.", null);
+		TunnelEndpoint bindEndpoint = bind == null ? (forward ? TunnelEndpoint.ephemeralLocalhost() : null)
+				: parseEndpoint(bind, true, "--bind");
+		TunnelEndpoint targetEndpoint = target == null ? null : parseEndpoint(target, false, "--target");
+		return new TunnelOptions(remote, forward ? TunnelMode.FORWARD : TunnelMode.REVERSE, bindEndpoint, targetEndpoint, null);
+	}
+
+	private record TunnelOptions(Id remotePeer, TunnelMode mode, TunnelEndpoint bind, TunnelEndpoint target,
+			TunnelPolicy policy) {
+	}
+
+	private static Id parsePeer(String value, String option) {
+		if (value == null)
+			throw CliException.usage(option + " <device-id> is required.", "Use boson-cli dht id on the other device.");
+		try {
+			return Id.of(value);
+		} catch (IllegalArgumentException e) {
+			throw CliException.usage(option + " needs a valid Boson device ID.", "Use boson-cli dht id on the other device.");
+		}
+	}
+
+	static TunnelEndpoint parseEndpoint(String value, boolean bind, String option) {
+		Matcher match = ENDPOINT.matcher(value);
+		if (match.matches()) {
+			String host = match.group(1);
+			String ipv6 = match.group(2);
+			int port = Integer.parseInt(match.group(3));
+			if ((host != null || ipv6.indexOf(':') >= 0) && (bind || port > 0)) {
+				try {
+					return TunnelEndpoint.of(host != null ? host : ipv6, port);
+				} catch (IllegalArgumentException e) {
+					throw CliException.usage("Invalid endpoint for " + option + ". " + e.getMessage(), null);
+				}
+			}
+		}
+		throw CliException.usage("Invalid endpoint for " + option + ".",
+				"Use host:port or [IPv6]:port. The port must be " + (bind ? "0 to 65535." : "1 to 65535."));
+	}
+
+	private static void checkNativeLibraries() {
+		try {
+			Quiche.version();
+			IceAgent.version();
+		} catch (LinkageError e) {
+			throw CliException.config("The tunnel could not load BosonQuiche or BosonIce. " +
+					ErrorReporter.sentence(Causes.describe(e)),
+					"Use the package for this platform, or set boson.quiche.library and boson.ice.library in JAVA_OPTS.");
+		}
+	}
+
+	private void configureIce(CliContext context, DataChannelManager.Builder builder) throws Exception {
+		if (context.nodeStatus().getService(NodeStatus.Service.TURN).isEmpty()) {
+			output().warning("The super node does not offer TURN. Trying direct connections with host candidates only.");
+			builder.iceServerProvider(IceServerProvider.none());
+			return;
+		}
+		CliContext.HttpService turn = context.httpService(NodeStatus.Service.TURN, "TURN");
+		builder.iceServer(turn.service().getPeerId(), turn.url().toExternalForm());
+	}
+
+	private void runTunnel(CliContext context, DhtSignalingChannel signaling, TunnelOptions options,
+			Id userId, CryptoIdentity identity) throws Exception {
+		RunState state = new RunState(identity.getId());
+		DataChannelManager.Builder builder = DataChannelManager.builder(context.vertx(), signaling)
+				.userId(userId).deviceIdentity(identity).config(CONFIG);
+		configureIce(context, builder);
+		InteractiveApproval approval = answer && options.policy() == null
+				? new InteractiveApproval(terminal()::readLine, output()::warning, state::requestStop) : null;
+		if (answer) {
+			TunnelAuthorizer authorizer = approval == null ? options.policy() : approval;
+			builder.incomingOfferHandler(Tunnel.incomingOfferHandler(context.vertx(), request -> {
+				if (!options.remotePeer().equals(request.getRemotePeerId()) || state.stopping.isDone())
+					return CompletableFuture.completedFuture(TunnelDecision.reject(Tunnel.REASON_UNAUTHORIZED));
+				return authorizer.authorize(request).thenApply(decision -> {
+					if (!request.isCancelled())
+						output().progress((decision.isApproved() ? "Approved " : "Declined ") +
+								modeText(request.getMode()) + " tunnel from device " + request.getRemotePeerId() + ".");
+					return decision;
+				});
+			}, state::connected));
+		}
+
+		DataChannelManager manager = builder.build();
+		Thread hook = new Thread(() -> {
+			state.requestStop();
+			try {
+				state.finished.get(STOP_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+			} catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+			} catch (Exception ignored) {
+				// Bound the shutdown hook even if one of the services is unreachable.
+			}
+		}, "boson-cli-tunnel-stop");
+		CompletableFuture<Tunnel> opening = null;
+		try {
+			// Let the command thread close the manager while the shutdown hook keeps the JVM alive.
+			Runtime.getRuntime().addShutdownHook(hook);
+			CompletableFuture<Void> subscription = signaling.subscribePeer(options.remotePeer())
+					.orTimeout(CONFIG.getConnectTimeout().toMillis(), TimeUnit.MILLISECONDS);
+			try {
+				await(CompletableFuture.anyOf(subscription, state.stopping));
+			} catch (Exception e) {
+				if (Thread.currentThread().isInterrupted())
+					throw e;
+				throw new CliException(ExitCode.UNAVAILABLE, "Could not subscribe to tunnel offers from device " +
+						options.remotePeer() + ". " + ErrorReporter.sentence(Causes.describe(e)),
+						"Check Web Gateway access and make sure another client is not using this device's subscriptions.");
+			}
+			if (state.stopping.isDone())
+				return;
+
+			if (answer) {
+				state.waiting(options.remotePeer());
+				await(state.stopping);
+			} else {
+				output().progress("Offering a " + modeText(options.mode()) + " tunnel to device " +
+						options.remotePeer() + " as device " + identity.getId() + ".");
+				opening = options.mode() == TunnelMode.FORWARD
+						? Tunnel.openForward(context.vertx(), manager, options.remotePeer(), options.bind(), options.target())
+						: Tunnel.openReverse(context.vertx(), manager, options.remotePeer(), options.target(), options.bind());
+				await(CompletableFuture.anyOf(opening.thenCompose(state::connected), state.stopping));
+			}
+		} catch (ChannelException e) {
+			if (!state.stopping.isDone())
+				throw tunnelFailure(e);
+		} finally {
+			boolean interrupted = Thread.interrupted();
+			state.requestStop();
+			if (opening != null)
+				opening.cancel(false);
+			if (approval != null)
+				approval.close();
+			try {
+				close(state.closeTunnels(), "tunnels");
+				close(manager.closeAll(), "the tunnel manager");
+			} finally {
+				try {
+					Runtime.getRuntime().removeShutdownHook(hook);
+				} catch (IllegalStateException ignored) {
+					// The hook is waiting for the command to finish closing its resources.
+				}
+				signaling.close();
+				context.close();
+				state.finished.complete(null);
+				if (interrupted)
+					Thread.currentThread().interrupt();
+			}
+		}
+	}
+
+	private void close(CompletableFuture<Void> closed, String resource) {
+		try {
+			closed.get(CLOSE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+		} catch (Exception e) {
+			output().warning("Could not close " + resource + ". " +
+					ErrorReporter.sentence(Causes.describe(ErrorReporter.unwrap(e))));
+		}
+	}
+
+	private static CliException tunnelFailure(ChannelException failure) {
+		return switch (failure.getCode()) {
+			case REJECTED -> {
+				long reason = failure.getApplicationErrorCode();
+				if (reason == Tunnel.REASON_BIND_FAILED)
+					yield CliException.failed("The answerer could not bind its listener.", "Check the requested bind address and port.");
+				yield new CliException(ExitCode.NOT_AUTHORIZED, "The answerer declined the tunnel offer.",
+						"Check its peer and endpoint policy, or approve the request on its terminal.");
+			}
+			case TIMEOUT -> new CliException(ExitCode.UNAVAILABLE, "The tunnel connection timed out.",
+					"Check that the answering device is waiting and that the peers can connect directly or through TURN.");
+			case TURN_ERROR -> new CliException(ExitCode.UNAVAILABLE, "The tunnel could not get TURN credentials.",
+					"Check that this device is registered and can use the advertised TURN service.");
+			default -> CliException.failed("The tunnel could not connect. " + ErrorReporter.sentence(failure.getMessage()),
+					"Run the command again with --verbose for details.");
+		};
+	}
+
+	private ApplicationLock lock(Id deviceId) {
+		Path stateDir = context().environment().userStateDir();
+		Path file = stateDir.resolve("boson").resolve("client")
+				.resolve("tunnel-" + deviceId + ".lock");
+		try {
+			Files.createDirectories(file.getParent());
+			return new ApplicationLock(file);
+		} catch (IllegalStateException e) {
+			throw new CliException(ExitCode.CONFLICT, "A tunnel command already uses device " + deviceId + ".",
+					"Stop it first, or use a separate registered device identity.");
+		} catch (AccessDeniedException e) {
+			throw CliException.failed("Permission denied while creating the tunnel lock at " + e.getFile() + ".",
+					"Check ownership and write permissions under " + stateDir + ".");
+		} catch (IOException e) {
+			throw CliException.failed("Cannot create the tunnel lock at " + file + ". " + e.getMessage(), null);
+		}
+	}
+
+	private static String modeText(TunnelMode mode) {
+		return mode.name().toLowerCase(Locale.ROOT);
+	}
+
+	private final class RunState {
+		private final Id localDevice;
+		private final Set<Tunnel> active = ConcurrentHashMap.newKeySet();
+		private final CompletableFuture<Void> stopping = new CompletableFuture<>();
+		private final CompletableFuture<Void> finished = new CompletableFuture<>();
+
+		private RunState(Id localDevice) {
+			this.localDevice = localDevice;
+		}
+
+		private void requestStop() {
+			stopping.complete(null);
+		}
+
+		private void waiting(Id remote) {
+			if (output().isJson())
+				output().jsonLine(Map.of("event", "waiting", "deviceId", localDevice, "peerId", remote));
+			else
+				output().event("Device " + localDevice + " is waiting for tunnel offers from " + remote +
+						". Press Ctrl+C to stop.");
+		}
+
+		private CompletableFuture<Void> connected(Tunnel tunnel) {
+			active.add(tunnel);
+			if (stopping.isDone()) {
+				active.remove(tunnel);
+				return tunnel.closeAsync();
+			}
+
+			String sessionId = tunnel.getChannel().getSessionId();
+			TunnelMode mode = tunnel.getMode();
+			boolean localListener = answer ? mode == TunnelMode.REVERSE : mode == TunnelMode.FORWARD;
+			TunnelEndpoint local = tunnel.getLocalEndpoint();
+			TunnelEndpoint remote = tunnel.getRemoteEndpoint();
+			Map<String, Object> event = new LinkedHashMap<>();
+			event.put("event", "connected");
+			event.put("deviceId", localDevice);
+			event.put("peerId", tunnel.getRemotePeerId());
+			event.put("sessionId", sessionId);
+			event.put("mode", modeText(mode));
+			event.put(localListener ? "localBind" : "localTarget", local.toString());
+			if (remote != null)
+				event.put(localListener ? "remoteTarget" : "remoteBind", remote.toString());
+
+			if (output().isJson()) {
+				output().jsonLine(event);
+			} else {
+				String localLabel = localListener ? "Local listener " : "Local target ";
+				String remoteLabel = remote == null
+						? (!answer && mode == TunnelMode.FORWARD ? ". The answerer selected the target" : "")
+						: (localListener ? ". Remote target " : ". Remote listener ") + remote;
+				output().event("Connected " + modeText(mode) + " tunnel with device " + tunnel.getRemotePeerId() +
+						". " + localLabel + local + remoteLabel + ". Press Ctrl+C to stop.");
+			}
+			return tunnel.whenClosed().whenComplete((ignored, error) -> {
+				active.remove(tunnel);
+				if (output().isJson())
+					output().jsonLine(Map.of("event", "closed", "deviceId", localDevice,
+							"peerId", tunnel.getRemotePeerId(), "sessionId", sessionId));
+				else
+					output().event("Tunnel with device " + tunnel.getRemotePeerId() + " closed.");
+			});
+		}
+
+		private CompletableFuture<Void> closeTunnels() {
+			return CompletableFuture.allOf(active.stream().map(Tunnel::closeAsync).toArray(CompletableFuture[]::new));
+		}
+	}
+
+	static final class InteractiveApproval implements TunnelAuthorizer, AutoCloseable {
+		private final Function<String, String> readLine;
+		private final Consumer<String> warning;
+		private final Runnable onEof;
+		private final AtomicBoolean busy = new AtomicBoolean();
+		private final ExecutorService worker = Executors.newSingleThreadExecutor(task -> {
+			Thread thread = new Thread(task, "boson-cli-tunnel-approval");
+			// A blocking console read can outlive the cancelled request.
+			thread.setDaemon(true);
+			return thread;
+		});
+
+		InteractiveApproval(Function<String, String> readLine, Consumer<String> warning, Runnable onEof) {
+			this.readLine = readLine;
+			this.warning = warning;
+			this.onEof = onEof;
+		}
+
+		@Override
+		public CompletableFuture<TunnelDecision> authorize(TunnelRequest request) {
+			if (!busy.compareAndSet(false, true))
+				return CompletableFuture.completedFuture(TunnelDecision.reject());
+			CompletableFuture<TunnelDecision> decision = new CompletableFuture<>();
+			request.onCancelled(() -> {
+				if (decision.complete(TunnelDecision.reject()))
+					warning.accept("The tunnel offer expired or was cancelled. Press Enter to dismiss its prompt.");
+			});
+			try {
+				worker.execute(() -> {
+					try {
+						prompt(request, decision);
+					} catch (CliException e) {
+						warning.accept(e.getMessage());
+						decision.complete(TunnelDecision.reject());
+					} catch (RuntimeException e) {
+						decision.completeExceptionally(e);
+					} finally {
+						busy.set(false);
+					}
+				});
+			} catch (RejectedExecutionException e) {
+				busy.set(false);
+				decision.complete(TunnelDecision.reject());
+			}
+			return decision;
+		}
+
+		private void prompt(TunnelRequest request, CompletableFuture<TunnelDecision> decision) {
+			if (decision.isDone())
+				return;
+			boolean bind = request.getMode() == TunnelMode.REVERSE;
+			TunnelEndpoint requested = request.getRequestedEndpoint();
+			TunnelEndpoint endpoint;
+			if (requested != null) {
+				endpoint = parseEndpoint(requested.toString(), bind, "the requested endpoint");
+			} else if (bind) {
+				endpoint = TunnelEndpoint.ephemeralLocalhost();
+			} else {
+				String target = readLine.apply("Forward offer from device " + request.getRemotePeerId() +
+						". Enter the target on this machine (host:port), or leave blank to decline: ");
+				if (target == null) {
+					endInput(decision);
+					return;
+				}
+				if (decision.isDone())
+					return;
+				if (target.isBlank()) {
+					decision.complete(TunnelDecision.reject());
+					return;
+				}
+				endpoint = parseEndpoint(target, false, "the target");
+			}
+			if (decision.isDone())
+				return;
+			String response = readLine.apply("Allow device " + request.getRemotePeerId() + " to " +
+					(bind ? "listen on " : "reach ") + endpoint + " through a " +
+					modeText(request.getMode()) + " tunnel? [y/N] ");
+			if (response == null) {
+				endInput(decision);
+				return;
+			}
+			boolean approved = "y".equalsIgnoreCase(response) || "yes".equalsIgnoreCase(response);
+			decision.complete(approved ? TunnelDecision.approve(endpoint) : TunnelDecision.reject());
+		}
+
+		private void endInput(CompletableFuture<TunnelDecision> decision) {
+			decision.complete(TunnelDecision.reject());
+			onEof.run();
+		}
+
+		@Override
+		public void close() {
+			worker.shutdownNow();
+		}
+	}
+}

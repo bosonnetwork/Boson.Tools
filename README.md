@@ -120,7 +120,7 @@ files readable by their owner only, never overwrite one, and warn when one is re
 
 ## Commands
 
-Every command follows `<tool> <group> <verb>`, with the same verbs throughout: `list`, `show`, `add`,
+Most commands follow `<tool> <group> <verb>`, with the same verbs throughout: `list`, `show`, `add`,
 `update`, `remove`, and a plain name where the effect differs (`deactivate`, `cancel`, `grant-admin`).
 `--help` works at every level, and `help <command>` too.
 
@@ -134,6 +134,7 @@ dht id | find node | find value | find peer | store | announce
 dht value list | show | remove
 dht peer list | show | remove
 proxy start
+tunnel [--offer | --answer]
 node id | status
 config init | show | set | unset
 identity create | import | show
@@ -153,6 +154,34 @@ util keygen | check-key | public-key | sign | hex-to-base58 | base58-to-hex
 - `proxy start` runs the Active Proxy client in the foreground until Ctrl+C, exposing a service on this
   machine at an address of the super node. One runs per device. With `--json` it prints one JSON event
   per line (`connected`, `disconnected`).
+
+### Peer-to-peer TCP tunnels
+
+Register each participant as a device and exchange the device IDs printed by `boson-cli dht id`.
+The answering device starts first.
+
+```sh
+# Answerer with a service on loopback port 8080
+boson-cli tunnel --answer --allow-peer "$OFFERER_ID" --allow-forward 127.0.0.1:8080
+
+# Offerer opens local loopback port 9001 to the allowed service
+boson-cli tunnel --peer "$ANSWERER_ID" --forward --bind 127.0.0.1:9001
+```
+
+Offer mode is the default. A `--reverse` offer requires a local `--target` and asks the answering
+device to listen. `--bind` selects the listener address on the listening side. Use port `0` to
+request an ephemeral port. The command prints the actual bound endpoint when the tunnel connects.
+
+The answerer can repeat `--allow-forward` and `--allow-reverse` to allow exact endpoints. An offer
+that omits a remote endpoint uses the first rule for its direction. With no endpoint rules, the
+answerer prompts for each request from `--allow-peer`. Provide preset endpoint rules in scripts and
+with `--json`, which emits one `waiting`, `connected`, or `closed` event per line. Stop either side
+with Ctrl+C. Use separate device identities for processes that need concurrent Gateway subscriptions.
+
+Each side uses its own super node's TURN service when available. If TURN is absent, the command
+warns and tries host candidates. Platform packages include the BosonIce and BosonQuiche libraries.
+For a portable installation, supply matching libraries through the JVM properties
+`boson.ice.library` and `boson.quiche.library` in `JAVA_OPTS`.
 
 `boson-director-cli`:
 
