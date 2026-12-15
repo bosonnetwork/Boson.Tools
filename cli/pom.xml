@@ -105,6 +105,11 @@
         </dependency>
 
         <dependency>
+            <groupId>io.bosonnetwork</groupId>
+            <artifactId>boson-datachannel</artifactId>
+        </dependency>
+
+        <dependency>
             <groupId>io.vertx</groupId>
             <artifactId>vertx-core</artifactId>
         </dependency>
@@ -276,4 +281,212 @@
             </plugin>
         </plugins>
     </build>
+
+    <!-- Match the distribution target. A host profile applies only when no target is specified,
+         so a cross build selects just its own bindings and the portable build ships neither. -->
+    <profiles>
+        <profile>
+            <id>macos-aarch64</id>
+            <activation>
+                <property>
+                    <name>target.platform</name>
+                    <value>macos-aarch64</value>
+                </property>
+            </activation>
+            <dependencies>
+                <dependency>
+                    <groupId>io.bosonnetwork</groupId>
+                    <artifactId>boson-quiche-native</artifactId>
+                    <classifier>macos-aarch64</classifier>
+                    <scope>runtime</scope>
+                </dependency>
+                <dependency>
+                    <groupId>io.bosonnetwork</groupId>
+                    <artifactId>boson-ice-native</artifactId>
+                    <classifier>macos-aarch64</classifier>
+                    <scope>runtime</scope>
+                </dependency>
+            </dependencies>
+        </profile>
+
+        <profile>
+            <id>host-macos-aarch64</id>
+            <activation>
+                <property>
+                    <name>!target.platform</name>
+                </property>
+                <os>
+                    <family>mac</family>
+                    <arch>aarch64</arch>
+                </os>
+            </activation>
+            <dependencies>
+                <dependency>
+                    <groupId>io.bosonnetwork</groupId>
+                    <artifactId>boson-quiche-native</artifactId>
+                    <classifier>macos-aarch64</classifier>
+                    <scope>runtime</scope>
+                </dependency>
+                <dependency>
+                    <groupId>io.bosonnetwork</groupId>
+                    <artifactId>boson-ice-native</artifactId>
+                    <classifier>macos-aarch64</classifier>
+                    <scope>runtime</scope>
+                </dependency>
+            </dependencies>
+        </profile>
+
+        <profile>
+            <id>linux-aarch64</id>
+            <activation>
+                <property>
+                    <name>target.platform</name>
+                    <value>linux-aarch64</value>
+                </property>
+            </activation>
+            <dependencies>
+                <dependency>
+                    <groupId>io.bosonnetwork</groupId>
+                    <artifactId>boson-quiche-native</artifactId>
+                    <classifier>linux-aarch64</classifier>
+                    <scope>runtime</scope>
+                </dependency>
+                <dependency>
+                    <groupId>io.bosonnetwork</groupId>
+                    <artifactId>boson-ice-native</artifactId>
+                    <classifier>linux-aarch64</classifier>
+                    <scope>runtime</scope>
+                </dependency>
+            </dependencies>
+        </profile>
+
+        <profile>
+            <id>host-linux-aarch64</id>
+            <activation>
+                <property>
+                    <name>!target.platform</name>
+                </property>
+                <os>
+                    <name>linux</name>
+                    <arch>aarch64</arch>
+                </os>
+            </activation>
+            <dependencies>
+                <dependency>
+                    <groupId>io.bosonnetwork</groupId>
+                    <artifactId>boson-quiche-native</artifactId>
+                    <classifier>linux-aarch64</classifier>
+                    <scope>runtime</scope>
+                </dependency>
+                <dependency>
+                    <groupId>io.bosonnetwork</groupId>
+                    <artifactId>boson-ice-native</artifactId>
+                    <classifier>linux-aarch64</classifier>
+                    <scope>runtime</scope>
+                </dependency>
+            </dependencies>
+        </profile>
+
+        <profile>
+            <id>linux-x86_64</id>
+            <activation>
+                <property>
+                    <name>target.platform</name>
+                    <value>linux-x86_64</value>
+                </property>
+            </activation>
+            <dependencies>
+                <dependency>
+                    <groupId>io.bosonnetwork</groupId>
+                    <artifactId>boson-quiche-native</artifactId>
+                    <classifier>linux-x86_64</classifier>
+                    <scope>runtime</scope>
+                </dependency>
+                <dependency>
+                    <groupId>io.bosonnetwork</groupId>
+                    <artifactId>boson-ice-native</artifactId>
+                    <classifier>linux-x86_64</classifier>
+                    <scope>runtime</scope>
+                </dependency>
+            </dependencies>
+        </profile>
+
+        <profile>
+            <id>host-linux-x86_64</id>
+            <activation>
+                <property>
+                    <name>!target.platform</name>
+                </property>
+                <os>
+                    <name>linux</name>
+                    <arch>amd64</arch>
+                </os>
+            </activation>
+            <dependencies>
+                <dependency>
+                    <groupId>io.bosonnetwork</groupId>
+                    <artifactId>boson-quiche-native</artifactId>
+                    <classifier>linux-x86_64</classifier>
+                    <scope>runtime</scope>
+                </dependency>
+                <dependency>
+                    <groupId>io.bosonnetwork</groupId>
+                    <artifactId>boson-ice-native</artifactId>
+                    <classifier>linux-x86_64</classifier>
+                    <scope>runtime</scope>
+                </dependency>
+            </dependencies>
+        </profile>
+
+        <profile>
+            <id>windows-x86_64</id>
+            <activation>
+                <property>
+                    <name>target.platform</name>
+                    <value>windows-x86_64</value>
+                </property>
+            </activation>
+            <dependencies>
+                <dependency>
+                    <groupId>io.bosonnetwork</groupId>
+                    <artifactId>boson-quiche-native</artifactId>
+                    <classifier>windows-x86_64</classifier>
+                    <scope>runtime</scope>
+                </dependency>
+                <dependency>
+                    <groupId>io.bosonnetwork</groupId>
+                    <artifactId>boson-ice-native</artifactId>
+                    <classifier>windows-x86_64</classifier>
+                    <scope>runtime</scope>
+                </dependency>
+            </dependencies>
+        </profile>
+
+        <profile>
+            <id>host-windows-x86_64</id>
+            <activation>
+                <property>
+                    <name>!target.platform</name>
+                </property>
+                <os>
+                    <family>windows</family>
+                    <arch>amd64</arch>
+                </os>
+            </activation>
+            <dependencies>
+                <dependency>
+                    <groupId>io.bosonnetwork</groupId>
+                    <artifactId>boson-quiche-native</artifactId>
+                    <classifier>windows-x86_64</classifier>
+                    <scope>runtime</scope>
+                </dependency>
+                <dependency>
+                    <groupId>io.bosonnetwork</groupId>
+                    <artifactId>boson-ice-native</artifactId>
+                    <classifier>windows-x86_64</classifier>
+                    <scope>runtime</scope>
+                </dependency>
+            </dependencies>
+        </profile>
+    </profiles>
 </project>

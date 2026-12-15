@@ -35,6 +35,7 @@ import io.bosonnetwork.cli.commands.NodeCommand;
 import io.bosonnetwork.cli.commands.IonStoreCommand;
 import io.bosonnetwork.cli.commands.ProxyCommand;
 import io.bosonnetwork.cli.commands.TurnCommand;
+import io.bosonnetwork.cli.commands.TunnelCommand;
 import io.bosonnetwork.cli.commands.UserCommand;
 import io.bosonnetwork.cli.commands.UtilCommand;
 import io.bosonnetwork.cli.common.CliApp;
@@ -59,7 +60,7 @@ import io.bosonnetwork.cli.services.ServiceErrors;
 @Command(name = "boson-cli",
 		description = {"The Boson command line client.",
 				"Registers you with a Boson super node, manages your account and devices, and uses the node's "
-						+ "services: objects, the DHT and the proxy. Only the node is configured; its services are "
+						+ "services: objects, the DHT and the proxy. It also opens peer-to-peer TCP tunnels. The node's services are "
 						+ "found through it.",
 				"",
 				"Getting started:",
@@ -69,7 +70,7 @@ import io.bosonnetwork.cli.services.ServiceErrors;
 				"  boson-cli ionstore put photo.jpg",
 				"  boson-cli proxy start --upstream localhost:8080"},
 		subcommands = {UserCommand.class, DeviceCommand.class, IonStoreCommand.class, DhtCommand.class,
-				ProxyCommand.class, TurnCommand.class, NodeCommand.class, ConfigCommand.class, IdentityCommand.class, UtilCommand.class,
+				ProxyCommand.class, TunnelCommand.class, TurnCommand.class, NodeCommand.class, ConfigCommand.class, IdentityCommand.class, UtilCommand.class,
 				HelpCommand.class})
 public class BosonCli extends DirectorApp {
 	@Mixin
