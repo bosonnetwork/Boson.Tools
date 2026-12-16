@@ -48,6 +48,7 @@ import io.bosonnetwork.cli.director.ConfigFile;
 import io.bosonnetwork.cli.director.DirectorCommand;
 import io.bosonnetwork.cli.director.Settings;
 import io.bosonnetwork.cli.director.Settings.Setting;
+import io.bosonnetwork.cli.director.Settings.Source;
 import io.bosonnetwork.crypto.Signature;
 import io.bosonnetwork.director.client.NodeStatus;
 import io.bosonnetwork.higgs.HiggsNode;
@@ -65,8 +66,8 @@ public class ProxyCommand extends CliGroup {
 
 	@Command(name = "start", description = {"Start the proxy, and keep it running until Ctrl+C.",
 			"The service is reached at a port of the super node, and, with --name-access, at an https name as well. "
-					+ "The options override the proxy settings in the configuration (proxyUpstream, proxyNameAccess and "
-					+ "proxyAnnounce), so that a configured proxy starts with no options at all. The tunnel reconnects "
+					+ "The options override the upstream, name-access and announce settings under proxy in the configuration. "
+					+ "A configured proxy starts with no options at all. The tunnel reconnects "
 					+ "by itself when the network drops. One proxy runs per device."})
 	public static class StartCommand extends DirectorCommand {
 		// How long to wait for the first connection before saying that it is taking long.
@@ -75,17 +76,17 @@ public class ProxyCommand extends CliGroup {
 
 		@Option(names = "--upstream", paramLabel = "<uri>",
 				description = "The service to expose: host:port for an http service, or scheme://host:port for any "
-						+ "other, as in tcp://localhost:22. Default: proxyUpstream in the configuration.")
+						+ "other, as in tcp://localhost:22. Default: proxy.upstream in the configuration.")
 		String upstream;
 
 		@Option(names = "--name-access", negatable = true,
 				description = "Ask for an https name as well; whether the node grants one depends on it and on your plan. "
-						+ "Needs an http service. Default: proxyNameAccess in the configuration, or no.")
+						+ "Needs an http service. Default: proxy.name-access in the configuration, or no.")
 		Boolean nameAccess;
 
 		@Option(names = "--announce", negatable = true,
 				description = "Announce the address on the DHT, as this device's peer, through the web gateway. "
-						+ "Default: proxyAnnounce in the configuration, or no.")
+						+ "Default: proxy.announce in the configuration, or no.")
 		Boolean announce;
 
 		@Override
@@ -172,25 +173,25 @@ public class ProxyCommand extends CliGroup {
 		// super node reports.
 		private Configuration configuration() throws Exception {
 			Settings settings = context().settings();
-			Setting upstreamSetting = settings.proxy(ConfigFile.PROXY_UPSTREAM);
-			String service = upstream != null ? upstream : upstreamSetting != null ? upstreamSetting.value() : null;
-			if (service == null)
+			Setting upstreamSetting = settings.commandPreset(ConfigFile.PROXY_UPSTREAM, upstream, "--upstream");
+			if (upstreamSetting == null)
 				throw CliException.usage("No service to expose is given.",
 						"Pass --upstream host:port, or set it once with " +
-								tool().command("config set proxyUpstream host:port") + ".");
+								tool().command("config set proxy.upstream host:port") + ".");
+			String service = upstreamSetting.value();
 
 			boolean name = nameAccess != null ? nameAccess :
-					Boolean.TRUE.equals(Settings.flag(settings.proxy(ConfigFile.PROXY_NAME_ACCESS)));
+					Boolean.TRUE.equals(Settings.flag(settings.commandPreset(ConfigFile.PROXY_NAME_ACCESS, null, null)));
 			boolean publish = announce != null ? announce :
-					Boolean.TRUE.equals(Settings.flag(settings.proxy(ConfigFile.PROXY_ANNOUNCE)));
+					Boolean.TRUE.equals(Settings.flag(settings.commandPreset(ConfigFile.PROXY_ANNOUNCE, null, null)));
 
 			Configuration.Builder builder = Configuration.builder();
 			try {
 				builder.upstream(service);
 			} catch (IllegalArgumentException e) {
-				String origin = upstream != null ? "--upstream" : upstreamSetting.origin();
-				throw new CliException(upstream != null ? ExitCode.USAGE : ExitCode.CONFIG,
-						ErrorReporter.sentence(e.getMessage()).replaceAll("\\.$", "") + " (from " + origin + ").",
+				int code = upstreamSetting.source() == Source.OPTION ? ExitCode.USAGE : ExitCode.CONFIG;
+				throw new CliException(code,
+						ErrorReporter.sentence(e.getMessage()).replaceAll("\\.$", "") + " (from " + upstreamSetting.origin() + ").",
 						"Use host:port for an http service, or scheme://host:port, such as tcp://127.0.0.1:22.");
 			}
 			// The builder has checked the value, so its scheme is what comes before ://, or http.

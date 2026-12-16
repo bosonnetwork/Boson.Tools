@@ -139,11 +139,20 @@ public class BosonCliServiceTests {
 	// ---- Configuration of the user and the device ----------------------------------------------
 
 	@Test
-	void theTemplateExplainsTheDeviceAndTheProxy(@TempDir Path dir) throws Exception {
-		user(dir);
+	void theTemplateExplainsTheDeviceAndShowsInactiveCommandPresets(@TempDir Path dir) throws Exception {
+		CliRunner cli = user(dir);
 		String config = Files.readString(clientDir(dir).resolve("boson.yaml"));
 		assertTrue(config.contains("# deviceIdentity: device.identity"), config);
-		assertTrue(config.contains("# proxyUpstream: localhost:8080"), config);
+		assertTrue(config.contains("# proxy:"), config);
+		assertTrue(config.contains("#   upstream: 'localhost:8080'"), config);
+		assertTrue(config.contains("# tunnel:"), config);
+		assertTrue(config.contains("#   offer:"), config);
+		assertTrue(config.contains("#   answer:"), config);
+		assertTrue(config.contains("#       - '127.0.0.1:8080'"), config);
+		Result show = cli.run("--json", "config", "show");
+		assertEquals(0, show.exitCode(), show::toString);
+		assertNull(show.json().get("proxy.upstream"));
+		assertNull(show.json().get("tunnel.answer.allow-forward"));
 	}
 
 	@Test
@@ -151,14 +160,13 @@ public class BosonCliServiceTests {
 		CliRunner cli = user(dir);
 		Id userId = Id.random();
 
-		assertEquals(0, cli.run("config", "set", "proxyUpstream", "tcp://127.0.0.1:22").exitCode());
-		assertEquals(0, cli.run("config", "set", "proxyNameAccess", "TRUE").exitCode());
-		assertTrue(Files.readString(clientDir(dir).resolve("boson.yaml")).contains("proxyNameAccess: 'true'") ||
-				Files.readString(clientDir(dir).resolve("boson.yaml")).contains("proxyNameAccess: true"));
+		assertEquals(0, cli.run("config", "set", "proxy.upstream", "tcp://127.0.0.1:22").exitCode());
+		assertEquals(0, cli.run("config", "set", "proxy.name-access", "TRUE").exitCode());
+		assertTrue(Files.readString(clientDir(dir).resolve("boson.yaml")).contains("  name-access: true"));
 
-		Result upstream = cli.run("config", "set", "proxyUpstream", "localhost");
+		Result upstream = cli.run("config", "set", "proxy.upstream", "localhost");
 		assertEquals(2, upstream.exitCode(), upstream::toString);
-		Result flag = cli.run("config", "set", "proxyAnnounce", "maybe");
+		Result flag = cli.run("config", "set", "proxy.announce", "maybe");
 		assertEquals(2, flag.exitCode(), flag::toString);
 		Result secret = cli.run("config", "set", "devicePrivateKey", "3Jx");
 		assertEquals(2, secret.exitCode(), secret::toString);
@@ -174,6 +182,90 @@ public class BosonCliServiceTests {
 		assertEquals(0, show.exitCode(), show::toString);
 		assertEquals(userId.toBase58String(), ((Map<?, ?>) show.json().get("userId")).get("value"));
 		assertEquals(false, ((Map<?, ?>) show.json().get("deviceIdentity")).get("exists"));
+	}
+
+	@Test
+	void editsNestedPresetsAndRetainsSiblingComments(@TempDir Path dir) throws Exception {
+		CliRunner cli = new CliRunner(BosonCli::new, dir);
+		Path config = clientDir(dir).resolve("boson.yaml");
+		Result initial = cli.run("config", "set", "tunnel.answer.allow-forward", "127.0.0.1:8080", "[::1]:8080");
+		assertEquals(0, initial.exitCode(), initial::toString);
+		Id peer = Id.random();
+		Result savedPeer = cli.run("--json", "config", "set", "tunnel.offer.peer", peer.toHexString());
+		assertEquals(0, savedPeer.exitCode(), savedPeer::toString);
+		assertEquals(peer.toBase58String(), savedPeer.json().get("value"));
+		Result direction = cli.run("--json", "config", "set", "tunnel.offer.direction", "REVERSE");
+		assertEquals(0, direction.exitCode(), direction::toString);
+		assertEquals("reverse", direction.json().get("value"));
+		Result show = cli.run("--json", "config", "show");
+		assertEquals(0, show.exitCode(), show::toString);
+		assertEquals(List.of("127.0.0.1:8080", "[::1]:8080"),
+				((Map<?, ?>) show.json().get("tunnel.answer.allow-forward")).get("value"));
+		assertTrue(Files.readString(config).contains("    allow-forward:"));
+
+		Files.writeString(config, """
+				# keep this header
+				tunnel:
+				  answer:
+				    allow-forward:
+				    - '127.0.0.1:8080'
+				    # keep with reverse
+				    allow-reverse: ['127.0.0.1:0']
+				  offer:
+				    direction: forward # keep this too
+				""");
+		Result replaced = cli.run("config", "set", "tunnel.answer.allow-forward", "[::1]:8081");
+		assertEquals(0, replaced.exitCode(), replaced::toString);
+		String changed = Files.readString(config);
+		assertTrue(changed.contains("    # keep with reverse\n    allow-reverse: ['127.0.0.1:0']"), changed);
+		assertTrue(changed.contains("    direction: forward # keep this too"), changed);
+		assertFalse(changed.contains("127.0.0.1:8080"), changed);
+
+		assertEquals(0, cli.run("config", "unset", "tunnel.answer.allow-forward").exitCode());
+		assertEquals(0, cli.run("config", "unset", "tunnel.answer.allow-reverse").exitCode());
+		assertEquals(0, cli.run("config", "show").exitCode());
+		assertEquals(0, cli.run("config", "set", "tunnel.answer.allow-reverse", "127.0.0.1:0").exitCode());
+		assertEquals(0, cli.run("config", "show").exitCode());
+	}
+
+	@Test
+	void rejectsInvalidPresetEditsBeforeWriting(@TempDir Path dir) throws Exception {
+		CliRunner cli = new CliRunner(BosonCli::new, dir);
+		Path config = clientDir(dir).resolve("boson.yaml");
+		String original = "tunnel: {offer: {direction: forward}} # keep\n";
+		Files.createDirectories(config.getParent());
+		Files.writeString(config, original);
+		assertEquals(0, cli.run("config", "show").exitCode());
+		Result edit = cli.run("config", "set", "tunnel.offer.direction", "reverse");
+		assertEquals(1, edit.exitCode(), edit::toString);
+		assertTrue(edit.err().contains("block-style mappings"), edit::toString);
+		assertEquals(original, Files.readString(config));
+		assertEquals(2, cli.run("config", "set", "tunnel.offer.direction", "reverse", "forward").exitCode());
+		assertEquals(2, cli.run("config", "set", "tunnel.answer.allow-forward", "127.0.0.1:0").exitCode());
+		assertEquals(2, cli.run("config", "set", "tunnel.mode", "answer").exitCode());
+		assertEquals(original, Files.readString(config));
+
+		for (String invalid : List.of("tunnel.offer.direction: forward\n",
+				"tunnel:\n  mode: answer\n",
+				"tunnel:\n  offer:\n    direction: forward\n    direction: reverse\n",
+				"tunnel:\n  answer:\n    allow-forward: 'localhost:8080'\n")) {
+			Files.writeString(config, invalid);
+			Result show = cli.run("config", "show");
+			assertEquals(3, show.exitCode(), show::toString);
+		}
+	}
+
+	@Test
+	void rejectsFlatProxyKeys(@TempDir Path dir) throws Exception {
+		CliRunner cli = new CliRunner(BosonCli::new, dir);
+		Path config = clientDir(dir).resolve("boson.yaml");
+		Files.createDirectories(config.getParent());
+		for (String oldKey : List.of("proxyUpstream", "proxyNameAccess", "proxyAnnounce")) {
+			Files.writeString(config, oldKey + ": true\n");
+			Result show = cli.run("config", "show");
+			assertEquals(3, show.exitCode(), show::toString);
+			assertTrue(show.err().contains("Unknown setting '" + oldKey + "'"), show::toString);
+		}
 	}
 
 	@Test
@@ -519,7 +611,7 @@ public class BosonCliServiceTests {
 
 		Result none = cli.run("proxy", "start");
 		assertEquals(2, none.exitCode(), none::toString);
-		assertTrue(none.err().contains("config set proxyUpstream"), none::toString);
+		assertTrue(none.err().contains("config set proxy.upstream"), none::toString);
 
 		Result invalid = cli.run("proxy", "start", "--upstream", "localhost");
 		assertEquals(2, invalid.exitCode(), invalid::toString);
@@ -530,11 +622,11 @@ public class BosonCliServiceTests {
 		assertTrue(named.err().contains("needs an http service"), named::toString);
 
 		// A bad value in the file is a configuration error, and the option overrides the file.
-		Files.writeString(clientDir(dir).resolve("boson.yaml"), "proxyUpstream: localhost\nproxyNameAccess: true\n",
+		Files.writeString(clientDir(dir).resolve("boson.yaml"), "proxy:\n  upstream: localhost\n  name-access: true\n",
 				StandardOpenOption.APPEND);
 		Result file = cli.run("proxy", "start");
 		assertEquals(3, file.exitCode(), file::toString);
-		assertTrue(file.err().contains("proxyUpstream in"), file::toString);
+		assertTrue(file.err().contains("proxy.upstream in"), file::toString);
 
 		// Without a proxy service on the node, a good configuration gets as far as looking for one, and no
 		// further: nothing here starts a tunnel.

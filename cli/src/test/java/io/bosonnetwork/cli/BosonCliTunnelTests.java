@@ -35,7 +35,9 @@ import java.io.StringWriter;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -81,18 +83,19 @@ class BosonCliTunnelTests {
 	void validatesModePeerAndEndpointOptionsBeforeConnecting(@TempDir Path dir) {
 		CliRunner cli = cli(dir);
 		String peer = Id.random().toString();
-		assertUsage(cli, "--peer <device-id> is required.", "tunnel");
-		assertUsage(cli, "--allow-peer requires --answer.", "tunnel", "--allow-peer", peer);
+		assertUsage(cli, "Choose either --offer or --answer.", "tunnel");
+		assertUsage(cli, "--peer <device-id> is required.", "tunnel", "--offer");
+		assertUsage(cli, "--allow-peer requires --answer.", "tunnel", "--offer", "--allow-peer", peer);
 		assertUsage(cli, "Choose either --offer or --answer.", "tunnel", "--offer", "--answer");
 		assertUsage(cli, "--peer is for offer mode.", "tunnel", "--answer", "--peer", peer);
 		assertUsage(cli, "--allow-peer <device-id> is required.", "tunnel", "--answer");
 		assertUsage(cli, "Interactive tunnel authorization requires a terminal.", "tunnel", "--answer", "--allow-peer", peer);
 		assertUsage(cli, "Interactive tunnel authorization requires a terminal.",
 				"--json", "tunnel", "--answer", "--allow-peer", peer);
-		assertUsage(cli, "Choose exactly one of --forward and --reverse.", "tunnel", "--peer", peer);
+		assertUsage(cli, "Choose exactly one of --forward and --reverse.", "tunnel", "--offer", "--peer", peer);
 		assertUsage(cli, "A reverse offer requires --target", "tunnel", "--offer", "--peer", peer, "--reverse");
-		assertUsage(cli, "Invalid endpoint for --target.", "tunnel", "--peer", peer, "--reverse", "--target", "localhost:0");
-		assertUsage(cli, "Invalid endpoint for --bind.", "tunnel", "--peer", peer, "--forward", "--bind", "::1:8080");
+		assertUsage(cli, "Invalid endpoint for --target.", "tunnel", "--offer", "--peer", peer, "--reverse", "--target", "localhost:0");
+		assertUsage(cli, "Invalid endpoint for --bind.", "tunnel", "--offer", "--peer", peer, "--forward", "--bind", "::1:8080");
 		assertUsage(cli, "Invalid endpoint for --allow-forward.", "tunnel", "--answer", "--allow-peer", peer,
 				"--allow-forward", "http://localhost:8080");
 
@@ -100,6 +103,42 @@ class BosonCliTunnelTests {
 		assertEquals(0, help.exitCode(), help::toString);
 		assertTrue(help.out().contains("--answer"), help::toString);
 		assertTrue(help.out().contains("--allow-peer"), help::toString);
+	}
+
+	@Test
+	void appliesOnlyTheSelectedRoleAndScopesPresetsToTheirDirectionAndDevice(@TempDir Path dir) throws Exception {
+		CliRunner cli = cli(dir);
+		Id savedPeer = deviceId();
+		Id otherPeer = deviceId();
+		Path configFile = dir.resolve("presets.yaml");
+		Files.writeString(configFile, """
+				tunnel:
+				  offer:
+				    peer: invalid-peer
+				    direction: forward
+				    bind: invalid-bind
+				    target: '127.0.0.1:8080'
+				  answer:
+				    allow-peer: '%s'
+				    allow-reverse: ['127.0.0.1:0']
+				""".formatted(savedPeer));
+
+		var badPeer = cli.run("--config", configFile.toString(), "tunnel", "--offer");
+		assertEquals(3, badPeer.exitCode(), badPeer::toString);
+		assertTrue(badPeer.err().contains("tunnel.offer.peer in " + configFile), badPeer::toString);
+		var badBind = cli.run("--config", configFile.toString(), "tunnel", "--offer", "--peer", otherPeer.toString());
+		assertEquals(3, badBind.exitCode(), badBind::toString);
+		assertTrue(badBind.err().contains("tunnel.offer.bind in " + configFile), badBind::toString);
+		assertUsage(cli, "A reverse offer requires --target", "--config", configFile.toString(),
+				"tunnel", "--offer", "--peer", otherPeer.toString(), "--reverse");
+		assertReadyForDirector(cli, "--config", configFile.toString(), "tunnel", "--offer", "--peer", otherPeer.toString(),
+				"--reverse", "--target", "127.0.0.1:8080");
+
+		assertUsage(cli, "Interactive tunnel authorization requires a terminal.", "--config", configFile.toString(),
+				"tunnel", "--answer", "--allow-peer", otherPeer.toString());
+		assertReadyForDirector(cli, "--config", configFile.toString(), "tunnel", "--answer", "--allow-peer", otherPeer.toString(),
+				"--allow-reverse", "127.0.0.1:0");
+		assertReadyForDirector(cli, "--config", configFile.toString(), "tunnel", "--answer", "--allow-peer", savedPeer.toHexString());
 	}
 
 	@ParameterizedTest
@@ -112,8 +151,24 @@ class BosonCliTunnelTests {
 			Id answerer = configure(answeringDir, gateway.director);
 			int echoPort = gateway.echo.actualPort();
 			String allowedEndpoint = LOOPBACK + ":" + (reverse ? 0 : echoPort);
-			try (RunningCommand answer = new RunningCommand(answeringDir, "--json", "tunnel", "--answer",
-					"--allow-peer", offerer.toString(), reverse ? "--allow-reverse" : "--allow-forward", allowedEndpoint)) {
+			Files.writeString(offeringDir.resolve("boson/client/boson.yaml"), """
+					tunnel:
+					  offer:
+					    peer: '%s'
+					    direction: %s
+					""".formatted(answerer, reverse ? "reverse" : "forward") +
+					(reverse ? "    target: '127.0.0.1:" + echoPort + "'\n" : ""), StandardOpenOption.APPEND);
+			Files.writeString(answeringDir.resolve("boson/client/boson.yaml"), """
+					tunnel:
+					  answer:
+					    allow-peer: '%s'
+					    %s: ['%s']
+					""".formatted(offerer, reverse ? "allow-reverse" : "allow-forward",
+					reverse ? allowedEndpoint : "127.0.0.1:1"), StandardOpenOption.APPEND);
+			List<String> answerArgs = new ArrayList<>(List.of("--json", "tunnel", "--answer"));
+			if (!reverse)
+				answerArgs.addAll(List.of("--allow-forward", allowedEndpoint));
+			try (RunningCommand answer = new RunningCommand(answeringDir, answerArgs.toArray(String[]::new))) {
 				JsonObject waiting = answer.event("waiting");
 				assertEquals(offerer.toString(), waiting.getString("peerId"));
 				assertEquals(answerer.toString(), waiting.getString("deviceId"));
@@ -122,16 +177,12 @@ class BosonCliTunnelTests {
 					var duplicate = cli(answeringDir).run("tunnel", "--answer", "--allow-peer", offerer.toString(),
 							"--allow-forward", allowedEndpoint);
 					assertEquals(6, duplicate.exitCode(), duplicate::toString);
-					var rejected = cli(offeringDir).run("tunnel", "--peer", answerer.toString(), "--forward",
-							"--target", LOOPBACK + ":1");
-					assertEquals(5, rejected.exitCode(), rejected::toString);
+					try (RunningCommand rejected = new RunningCommand(offeringDir, "tunnel", "--offer", "--target", LOOPBACK + ":1")) {
+						assertEquals(5, rejected.exited.get(8, TimeUnit.SECONDS), rejected.err::toString);
+					}
 				}
 
-				List<String> args = new ArrayList<>(List.of("--json", "tunnel", "--peer", answerer.toString(),
-						reverse ? "--reverse" : "--forward"));
-				if (reverse)
-					args.addAll(List.of("--target", LOOPBACK + ":" + echoPort));
-				try (RunningCommand offer = new RunningCommand(offeringDir, args.toArray(String[]::new))) {
+				try (RunningCommand offer = new RunningCommand(offeringDir, "--json", "tunnel", "--offer")) {
 					JsonObject connected = offer.event("connected");
 					JsonObject accepted = answer.event("connected");
 					assertEquals(connected.getString("sessionId"), accepted.getString("sessionId"));
@@ -169,6 +220,12 @@ class BosonCliTunnelTests {
 		var result = cli.run(args);
 		assertEquals(2, result.exitCode(), result::toString);
 		assertTrue(result.err().contains(text), result::toString);
+	}
+
+	private static void assertReadyForDirector(CliRunner cli, String... args) {
+		var result = cli.run(args);
+		assertEquals(3, result.exitCode(), result::toString);
+		assertTrue(result.err().contains("No Director URL is configured"), result::toString);
 	}
 
 	private static CliRunner cli(Path dir) {
