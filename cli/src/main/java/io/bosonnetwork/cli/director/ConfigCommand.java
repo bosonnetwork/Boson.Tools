@@ -38,10 +38,12 @@ import picocli.CommandLine.Parameters;
 
 import io.bosonnetwork.Id;
 import io.bosonnetwork.activeproxy.Configuration;
+import io.bosonnetwork.cli.commands.TunnelCommand;
 import io.bosonnetwork.cli.common.CliException;
 import io.bosonnetwork.cli.common.CliGroup;
 import io.bosonnetwork.cli.common.ErrorReporter;
 import io.bosonnetwork.cli.common.Formats;
+import io.bosonnetwork.cli.director.Settings.ListSetting;
 import io.bosonnetwork.cli.director.Settings.Setting;
 
 /**
@@ -104,14 +106,16 @@ public class ConfigCommand extends CliGroup {
 			plain.add(settings.nodeId());
 			plain.add(settings.resolve());
 			List<String> plainKeys = new ArrayList<>(List.of(ConfigFile.URL, ConfigFile.NODE_ID, ConfigFile.RESOLVE));
-			List<Setting> clientSettings = new ArrayList<>();
-			List<String> clientKeys = new ArrayList<>();
+			Map<String, DisplaySetting> clientSettings = new LinkedHashMap<>();
 			if (device) {
-				clientSettings.add(settings.userId());
-				clientKeys.add(ConfigFile.USER_ID);
-				for (String key : List.of(ConfigFile.PROXY_UPSTREAM, ConfigFile.PROXY_NAME_ACCESS, ConfigFile.PROXY_ANNOUNCE)) {
-					clientSettings.add(settings.proxy(key));
-					clientKeys.add(key);
+				clientSettings.put(ConfigFile.USER_ID, display(settings.userId()));
+				for (String key : tool().configKeys()) {
+					if (ConfigFile.isList(key)) {
+						ListSetting list = settings.commandList(key, List.of(), null);
+						clientSettings.put(key, list == null ? null : new DisplaySetting(list.values(), "configuration file"));
+					} else if (key.indexOf('.') >= 0) {
+						clientSettings.put(key, display(settings.commandPreset(key, null, null)));
+					}
 				}
 			}
 
@@ -124,8 +128,7 @@ public class ConfigCommand extends CliGroup {
 				json.put("identity", identity.json());
 				if (device) {
 					json.put("deviceIdentity", deviceIdentity.json());
-					for (int i = 0; i < clientSettings.size(); i++)
-						json.put(clientKeys.get(i), settingJson(clientSettings.get(i)));
+					clientSettings.forEach((key, setting) -> json.put(key, setting == null ? null : setting.json()));
 				}
 				output().json(json);
 				return;
@@ -142,8 +145,8 @@ public class ConfigCommand extends CliGroup {
 			rows.add(identity.row("identity"));
 			if (device) {
 				rows.add(deviceIdentity.row("deviceIdentity"));
-				for (int i = 0; i < clientSettings.size(); i++)
-					rows.add(row(clientKeys.get(i), clientSettings.get(i)));
+				clientSettings.forEach((key, setting) -> rows.add(setting == null
+						? List.of(key, Formats.NONE, Formats.NONE) : List.of(key, setting.value().toString(), setting.from())));
 			}
 			output().table(List.of("SETTING", "VALUE", "FROM"), rows);
 
@@ -190,12 +193,20 @@ public class ConfigCommand extends CliGroup {
 		}
 
 		private static Object settingJson(Setting setting) {
-			if (setting == null)
-				return null;
-			Map<String, Object> json = new LinkedHashMap<>();
-			json.put("value", setting.value());
-			json.put("from", from(setting));
-			return json;
+			return setting == null ? null : display(setting).json();
+		}
+
+		private static DisplaySetting display(Setting setting) {
+			return setting == null ? null : new DisplaySetting(setting.value(), from(setting));
+		}
+
+		private record DisplaySetting(Object value, String from) {
+			Map<String, Object> json() {
+				Map<String, Object> json = new LinkedHashMap<>();
+				json.put("value", value);
+				json.put("from", from);
+				return json;
+			}
 		}
 
 		private static String from(Setting setting) {
@@ -208,42 +219,51 @@ public class ConfigCommand extends CliGroup {
 	}
 
 	@Command(name = "set", description = {"Change a setting in the configuration file.",
+			"Use a dotted path for a nested setting. For a list, supply every value in the new list.",
 			"Creates the file if it does not exist. Comments and the other settings are kept."})
 	public static class SetCommand extends DirectorCommand {
-		@Parameters(index = "0", paramLabel = "<key>",
-				description = "The setting, such as url or nodeId. 'config show' lists them, and a wrong one is named.")
+		@Parameters(index = "0", paramLabel = "<path>",
+				description = "The setting path, such as url or tunnel.offer.peer. 'config show' lists the paths.")
 		String key;
 
-		@Parameters(index = "1", paramLabel = "<value>", description = "The new value.")
-		String value;
+		@Parameters(index = "1..*", arity = "1..*", paramLabel = "<value>", description = "The new value or list entries.")
+		List<String> values;
 
 		@Override
 		protected void run() {
 			checkKey(tool(), key, true);
-			String normalized = checkValue(tool(), key, value);
+			boolean list = ConfigFile.isList(key);
+			if (!list && values.size() != 1)
+				throw CliException.usage(key + " takes exactly one value.", null);
+			List<String> normalized = values.stream().map(value -> checkValue(tool(), key, value)).toList();
 			Path path = Settings.configFileLocation(tool(), context().environment(), context().options());
 
-			ConfigFile.set(path, key, normalized, ConfigFile.header(tool()));
+			String scalar = normalized.get(0);
+			if (list)
+				ConfigFile.setList(path, key, normalized, ConfigFile.header(tool()));
+			else
+				ConfigFile.set(path, key, scalar, ConfigFile.header(tool()));
+			Object stored = list ? normalized : scalar;
 
 			if (output().isJson()) {
 				Map<String, Object> json = new LinkedHashMap<>();
 				json.put("configFile", path.toString());
 				json.put("key", key);
-				json.put("value", normalized);
+				json.put("value", stored);
 				output().json(json);
 				return;
 			}
 
-			output().message("Set " + key + " to " + normalized + " in " + path + ".");
+			output().message("Set " + key + " to " + stored + " in " + path + ".");
 			if ((key.equals(ConfigFile.IDENTITY) || key.equals(ConfigFile.DEVICE_IDENTITY)) &&
-					!Path.of(normalized).isAbsolute() && !normalized.startsWith("~"))
+					!Path.of(scalar).isAbsolute() && !scalar.startsWith("~"))
 				output().message("A relative identity file is relative to the configuration file's directory.");
 		}
 	}
 
 	@Command(name = "unset", description = "Remove a setting from the configuration file.")
 	public static class UnsetCommand extends DirectorCommand {
-		@Parameters(index = "0", paramLabel = "<key>", description = "The setting, such as resolve or privateKey.")
+		@Parameters(index = "0", paramLabel = "<path>", description = "The setting path, such as resolve or proxy.upstream.")
 		String key;
 
 		@Override
@@ -350,7 +370,11 @@ public class ConfigCommand extends CliGroup {
 					return flag;
 				throw CliException.usage(key + " is true or false, not '" + value + "'.", null);
 			}
-			default -> throw new IllegalStateException("Unchecked setting " + key);
+			default -> {
+				if (key.startsWith("tunnel."))
+					return TunnelCommand.normalizePreset(key, v);
+				throw new IllegalStateException("Unchecked setting " + key);
+			}
 		}
 	}
 }

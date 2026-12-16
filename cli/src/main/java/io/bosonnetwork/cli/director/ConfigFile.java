@@ -22,6 +22,7 @@
 
 package io.bosonnetwork.cli.director;
 
+import java.io.BufferedReader;
 import java.io.IOException;
 import java.nio.file.AccessDeniedException;
 import java.nio.file.FileAlreadyExistsException;
@@ -29,7 +30,6 @@ import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -37,7 +37,9 @@ import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
 
+import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 
 import io.bosonnetwork.cli.common.CliException;
@@ -45,8 +47,8 @@ import io.bosonnetwork.cli.common.FilePermissions;
 import io.bosonnetwork.json.Json;
 
 /**
- * The configuration file shared by the Boson command line tools: flat YAML, one {@code key: value}
- * setting per line.
+ * The YAML configuration shared by the Boson command line tools. Global settings live at the root
+ * and command defaults live in mappings named after their commands.
  * <pre>
  * url: https://node.example.com:9000
  * nodeId: 5vVHp...        # optional
@@ -56,11 +58,8 @@ import io.bosonnetwork.json.Json;
  * </pre>
  * {@code boson-cli} also takes the device it acts with ({@code deviceIdentity} or
  * {@code devicePrivateKey}), the user a device acts for when the user key is not at hand
- * ({@code userId}), and the defaults of {@code proxy start} ({@code proxyUpstream},
- * {@code proxyNameAccess}, {@code proxyAnnounce}). Which keys a file may hold is up to its tool
- * ({@link ToolSpec#configKeys()}).
- * Editing works on the lines of the file, not on a parsed and re-serialized document, so that the
- * comments explaining the settings survive every change.
+ * ({@code userId}), and the defaults of {@code proxy start} and {@code tunnel}. Which paths a file
+ * may hold is up to its tool ({@link ToolSpec#configKeys()}).
  */
 public final class ConfigFile {
 	/** The Director URL. */
@@ -80,23 +79,34 @@ public final class ConfigFile {
 	/** The device private key, inline. */
 	public static final String DEVICE_PRIVATE_KEY = "devicePrivateKey";
 	/** The local service {@code proxy start} exposes. */
-	public static final String PROXY_UPSTREAM = "proxyUpstream";
+	public static final String PROXY_UPSTREAM = "proxy.upstream";
 	/** Whether {@code proxy start} asks for a named endpoint. */
-	public static final String PROXY_NAME_ACCESS = "proxyNameAccess";
+	public static final String PROXY_NAME_ACCESS = "proxy.name-access";
 	/** Whether {@code proxy start} announces the endpoint on the DHT. */
-	public static final String PROXY_ANNOUNCE = "proxyAnnounce";
+	public static final String PROXY_ANNOUNCE = "proxy.announce";
+
+	public static final String TUNNEL_PEER = "tunnel.offer.peer";
+	public static final String TUNNEL_DIRECTION = "tunnel.offer.direction";
+	public static final String TUNNEL_BIND = "tunnel.offer.bind";
+	public static final String TUNNEL_TARGET = "tunnel.offer.target";
+	public static final String TUNNEL_ALLOW_PEER = "tunnel.answer.allow-peer";
+	public static final String TUNNEL_ALLOW_FORWARD = "tunnel.answer.allow-forward";
+	public static final String TUNNEL_ALLOW_REVERSE = "tunnel.answer.allow-reverse";
 
 	/** The settings of a tool that talks to the Director only, in the order they are documented. */
 	public static final List<String> DIRECTOR_KEYS = List.of(URL, NODE_ID, RESOLVE, IDENTITY, PRIVATE_KEY);
 	/** The settings of a tool that also uses the super node's services, in the order they are documented. */
 	public static final List<String> CLIENT_KEYS = List.of(URL, NODE_ID, RESOLVE, IDENTITY, PRIVATE_KEY, USER_ID,
-			DEVICE_IDENTITY, DEVICE_PRIVATE_KEY, PROXY_UPSTREAM, PROXY_NAME_ACCESS, PROXY_ANNOUNCE);
+			DEVICE_IDENTITY, DEVICE_PRIVATE_KEY, PROXY_UPSTREAM, PROXY_NAME_ACCESS, PROXY_ANNOUNCE, TUNNEL_PEER,
+			TUNNEL_DIRECTION, TUNNEL_BIND, TUNNEL_TARGET, TUNNEL_ALLOW_PEER, TUNNEL_ALLOW_FORWARD, TUNNEL_ALLOW_REVERSE);
 	/** Every setting there is. */
 	public static final List<String> ALL_KEYS = CLIENT_KEYS;
 	/** The settings holding a private key, which the command line never takes. */
 	public static final List<String> SECRET_KEYS = List.of(PRIVATE_KEY, DEVICE_PRIVATE_KEY);
-	/** The settings holding a flag. */
-	public static final List<String> FLAG_KEYS = List.of(PROXY_NAME_ACCESS, PROXY_ANNOUNCE);
+
+	static boolean isList(String path) {
+		return TUNNEL_ALLOW_FORWARD.equals(path) || TUNNEL_ALLOW_REVERSE.equals(path);
+	}
 
 	// A value that YAML reads as the same string without quotes: no leading indicator character, no
 	// ": " or " #", and not a word YAML reads as a boolean or null.
@@ -106,11 +116,13 @@ public final class ConfigFile {
 	private final Path path;
 	private final boolean exists;
 	private final Map<String, String> values;
+	private final Map<String, List<String>> lists;
 
-	private ConfigFile(Path path, boolean exists, Map<String, String> values) {
+	private ConfigFile(Path path, boolean exists, Map<String, String> values, Map<String, List<String>> lists) {
 		this.path = path;
 		this.exists = exists;
-		this.values = Collections.unmodifiableMap(values);
+		this.values = Map.copyOf(values);
+		this.lists = Map.copyOf(lists);
 	}
 
 	/**
@@ -123,42 +135,77 @@ public final class ConfigFile {
 	 */
 	public static ConfigFile load(Path path, List<String> keys) {
 		if (!Files.exists(path))
-			return new ConfigFile(path, false, Map.of());
+			return new ConfigFile(path, false, Map.of(), Map.of());
 
 		JsonNode root;
-		try {
-			root = Json.yamlMapper().readTree(path.toFile());
+		try (BufferedReader reader = Files.newBufferedReader(path)) {
+			root = Json.yamlMapper().reader()
+					.with(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
+					.with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+					.readTree(reader);
 		} catch (JsonProcessingException e) {
 			throw CliException.config("Cannot read the configuration file " + path + ": " + e.getOriginalMessage(),
-					"It should hold settings as 'key: value' lines.");
+					"Use one YAML document with the settings in a mapping.");
 		} catch (IOException e) {
 			throw CliException.config("Cannot read the configuration file " + path + ": " + describe(e), null);
 		}
 
 		Map<String, String> values = new LinkedHashMap<>();
+		Map<String, List<String>> lists = new LinkedHashMap<>();
 		if (root == null || root.isMissingNode() || root.isNull())
-			return new ConfigFile(path, true, values);
+			return new ConfigFile(path, true, values, lists);
 
 		if (!root.isObject())
-			throw CliException.config("The configuration file " + path + " is not a list of settings.",
-					"It should hold settings as 'key: value' lines.");
+			throw CliException.config("The configuration file " + path + " needs a mapping of settings.", null);
 
-		for (Iterator<Map.Entry<String, JsonNode>> it = root.fields(); it.hasNext(); ) {
+		readMapping(path, keys, root, "", values, lists);
+		return new ConfigFile(path, true, values, lists);
+	}
+
+	private static void readMapping(Path path, List<String> keys, JsonNode mapping, String parent,
+			Map<String, String> values, Map<String, List<String>> lists) {
+		for (Iterator<Map.Entry<String, JsonNode>> it = mapping.fields(); it.hasNext(); ) {
 			Map.Entry<String, JsonNode> field = it.next();
-			String key = field.getKey();
+			String name = field.getKey();
+			String key = parent + name;
 			JsonNode value = field.getValue();
 
+			if (name.indexOf('.') >= 0)
+				throw CliException.config("Use nested YAML fields for '" + key + "' in " + path + ".", null);
+			if (keys.stream().anyMatch(known -> known.startsWith(key + "."))) {
+				if (value.isObject())
+					readMapping(path, keys, value, key + ".", values, lists);
+				else if (!value.isNull())
+					throw wrongType(path, key, "a mapping");
+				continue;
+			}
 			if (!keys.contains(key))
 				throw CliException.config("Unknown setting '" + key + "' in " + path + ".",
 						"The settings are: " + String.join(", ", keys) + ".");
+			if (value.isNull())
+				continue;
+			if (isList(key)) {
+				if (!value.isArray())
+					throw wrongType(path, key, "a list of endpoints");
+				List<String> endpoints = new ArrayList<>();
+				for (JsonNode endpoint : value) {
+					if (!endpoint.isTextual())
+						throw wrongType(path, key, "a list of endpoint strings");
+					endpoints.add(endpoint.asText().strip());
+				}
+				lists.put(key, List.copyOf(endpoints));
+				continue;
+			}
 			if (value.isContainerNode())
-				throw CliException.config("The setting '" + key + "' in " + path + " must be a single value.", null);
+				throw wrongType(path, key, "a single value");
 
-			if (!value.isNull() && !value.asText().isBlank())
+			if (!value.asText().isBlank())
 				values.put(key, value.asText().strip());
 		}
+	}
 
-		return new ConfigFile(path, true, values);
+	private static CliException wrongType(Path path, String key, String expected) {
+		return CliException.config("The setting '" + key + "' in " + path + " must be " + expected + ".", null);
 	}
 
 	/**
@@ -189,6 +236,10 @@ public final class ConfigFile {
 		return values.get(key);
 	}
 
+	List<String> list(String key) {
+		return lists.get(key);
+	}
+
 	/**
 	 * Creates a configuration file, readable by its owner only.
 	 *
@@ -201,7 +252,7 @@ public final class ConfigFile {
 			FilePermissions.writeNewPrivateFile(path, content);
 		} catch (FileAlreadyExistsException e) {
 			throw CliException.failed("The configuration file " + path + " already exists; it was not changed.",
-					"Change a setting in it with 'config set <key> <value>'.");
+					"Change a setting in it with 'config set <path> <value>'.");
 		} catch (IOException e) {
 			throw CliException.failed("Cannot write the configuration file " + path + ": " + describe(e), null);
 		}
@@ -210,8 +261,8 @@ public final class ConfigFile {
 	/**
 	 * Sets a setting in a configuration file, creating the file if it does not exist.
 	 * <p>
-	 * The line setting the key is replaced; failing that, a commented-out {@code # key:} line, as the
-	 * templates carry; failing that, the setting is appended. Every other line is kept as it is.
+	 * Nested paths are edited in their mapping. At the root, the line setting the key or its commented
+	 * template placeholder is replaced when present. Other settings retain their original text.
 	 *
 	 * @param path   the file
 	 * @param key    the setting, one of {@link #ALL_KEYS}
@@ -220,6 +271,12 @@ public final class ConfigFile {
 	 * @throws CliException if the file cannot be read or written
 	 */
 	public static void set(Path path, String key, String value, String header) {
+		if (key.indexOf('.') >= 0) {
+			String yaml = PROXY_NAME_ACCESS.equals(key) || PROXY_ANNOUNCE.equals(key) ? value : quote(value);
+			setPreset(path, key, List.of(" " + yaml), header);
+			return;
+		}
+
 		String setting = key + ": " + quote(value);
 		if (!Files.exists(path)) {
 			create(path, header + setting + System.lineSeparator());
@@ -263,6 +320,26 @@ public final class ConfigFile {
 		writeLines(path, lines);
 	}
 
+	static void setList(Path path, String key, List<String> values, String header) {
+		List<String> yaml = new ArrayList<>();
+		yaml.add("");
+		for (String value : values)
+			yaml.add("  - " + quote(value));
+		setPreset(path, key, yaml, header);
+	}
+
+	private static void setPreset(Path path, String key, List<String> yaml, String header) {
+		boolean exists = Files.exists(path);
+		List<String> lines = exists ? readLines(path) : new ArrayList<>(header.lines().toList());
+		ConfigEditor editor = new ConfigEditor(path, lines);
+		editor.set(key, yaml);
+		editor.validate();
+		if (exists)
+			writeLines(path, lines);
+		else
+			create(path, String.join(System.lineSeparator(), lines) + System.lineSeparator());
+	}
+
 	/**
 	 * Removes a setting from a configuration file.
 	 *
@@ -276,6 +353,16 @@ public final class ConfigFile {
 			return false;
 
 		List<String> lines = readLines(path);
+		if (key.indexOf('.') >= 0) {
+			ConfigEditor editor = new ConfigEditor(path, lines);
+			boolean removed = editor.unset(key);
+			if (removed) {
+				editor.validate();
+				writeLines(path, lines);
+			}
+			return removed;
+		}
+
 		Pattern active = activeLine(key);
 		boolean removed = lines.removeIf(line -> active.matcher(line).matches());
 		if (removed)
@@ -308,7 +395,7 @@ public final class ConfigFile {
 		String n = System.lineSeparator();
 		return "# " + tool.name() + " configuration." + n +
 				"#" + n +
-				"# Change a setting with '" + tool.name() + " config set <key> <value>', or edit this file." + n +
+				"# Change a setting with '" + tool.name() + " config set <path> <value>', or edit this file." + n +
 				"# Command-line options and BOSON_* environment variables override it." + n +
 				n +
 				"# The Director of the super node: scheme, host and port. Use https:// for" + n +
@@ -346,9 +433,26 @@ public final class ConfigFile {
 				"# The defaults of '" + tool.name() + " proxy start': the local service to" + n +
 				"# expose, as host:port or scheme://host:port, whether to ask for a named" + n +
 				"# https endpoint, and whether to announce the endpoint on the DHT." + n +
-				"# " + PROXY_UPSTREAM + ": localhost:8080" + n +
-				"# " + PROXY_NAME_ACCESS + ": false" + n +
-				"# " + PROXY_ANNOUNCE + ": false" + n;
+				"# proxy:" + n +
+				"#   upstream: 'localhost:8080'" + n +
+				"#   name-access: false" + n +
+				"#   announce: false" + n +
+				n +
+				"# Select --offer or --answer explicitly. CLI options override these defaults." + n +
+				"# Use 'config set tunnel.offer.peer <device-id>' to set a nested value." + n +
+				"# Answer rules are specific to allow-peer. With no rules, approve on the terminal." + n +
+				"# tunnel:" + n +
+				"#   offer:" + n +
+				"#     peer: '<answerer-device-id>'" + n +
+				"#     direction: forward" + n +
+				"#     bind: '127.0.0.1:9001'" + n +
+				"#     target: '127.0.0.1:8080'" + n +
+				"#   answer:" + n +
+				"#     allow-peer: '<offerer-device-id>'" + n +
+				"#     allow-forward:" + n +
+				"#       - '127.0.0.1:8080'" + n +
+				"#     allow-reverse:" + n +
+				"#       - '127.0.0.1:0'" + n;
 	}
 
 	/**

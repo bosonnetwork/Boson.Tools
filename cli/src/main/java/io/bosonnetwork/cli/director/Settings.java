@@ -27,6 +27,7 @@ import java.net.MalformedURLException;
 import java.net.URL;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Objects;
 
 import io.bosonnetwork.Id;
@@ -300,15 +301,24 @@ public final class Settings {
 		}
 	}
 
-	/**
-	 * Returns a setting of {@code proxy start}, which the command line overrides.
-	 *
-	 * @param key one of {@link ConfigFile#PROXY_UPSTREAM}, {@link ConfigFile#PROXY_NAME_ACCESS} and
-	 *            {@link ConfigFile#PROXY_ANNOUNCE}
-	 * @return the setting, or {@code null} if it is not set
-	 */
-	public Setting proxy(String key) {
+	/** Resolves a command's scalar option before its saved value. */
+	public Setting commandPreset(String key, String option, String optionName) {
+		if (option != null)
+			return new Setting(key, option.strip(), Source.OPTION, optionName);
+
 		return pick(key, null, null, null);
+	}
+
+	/** An ordered endpoint list and the source of the winning value. */
+	public record ListSetting(List<String> values, Source source, String origin) {
+	}
+
+	/** Resolves a repeatable command option as a whole list. */
+	public ListSetting commandList(String key, List<String> options, String optionName) {
+		if (!options.isEmpty())
+			return new ListSetting(List.copyOf(options), Source.OPTION, optionName);
+		List<String> values = config.list(key);
+		return values == null ? null : new ListSetting(values, Source.FILE, key + " in " + config.path());
 	}
 
 	/**

@@ -54,7 +54,12 @@ import io.bosonnetwork.cli.common.CliException;
 import io.bosonnetwork.cli.common.ErrorReporter;
 import io.bosonnetwork.cli.common.ExitCode;
 import io.bosonnetwork.cli.director.CliContext;
+import io.bosonnetwork.cli.director.ConfigFile;
 import io.bosonnetwork.cli.director.DirectorCommand;
+import io.bosonnetwork.cli.director.Settings;
+import io.bosonnetwork.cli.director.Settings.ListSetting;
+import io.bosonnetwork.cli.director.Settings.Setting;
+import io.bosonnetwork.cli.director.Settings.Source;
 import io.bosonnetwork.crypto.CryptoIdentity;
 import io.bosonnetwork.datachannel.ChannelException;
 import io.bosonnetwork.datachannel.DataChannelConfig;
@@ -77,7 +82,7 @@ import io.bosonnetwork.utils.ApplicationLock;
 /** Opens or answers peer-to-peer TCP tunnels using this machine's device identity. */
 @Command(name = "tunnel", description = {
 		"Open or answer a peer-to-peer TCP tunnel. Runs in the foreground until Ctrl+C.",
-		"Use --peer and --forward or --reverse to offer a tunnel. Use --answer with --allow-peer to wait for offers.",
+		"Select --offer or --answer. Options override the corresponding tunnel.offer or tunnel.answer settings.",
 		"An answerer with no endpoint rules asks for approval on the terminal."})
 public class TunnelCommand extends DirectorCommand {
 	private static final int STOP_TIMEOUT_SECONDS = 30;
@@ -89,7 +94,7 @@ public class TunnelCommand extends DirectorCommand {
 	private static final Pattern ENDPOINT = Pattern.compile(
 			"(?:([a-zA-Z0-9_.-]+)|\\[([0-9a-fA-F:.]+(?:%[a-zA-Z0-9_.-]+)?)\\]):([0-9]{1,5})");
 
-	@Option(names = "--offer", description = "Initiate a tunnel (the default).")
+	@Option(names = "--offer", description = "Initiate a tunnel.")
 	boolean offer;
 
 	@Option(names = "--answer", description = "Wait for tunnel offers from an allowed peer.")
@@ -145,7 +150,7 @@ public class TunnelCommand extends DirectorCommand {
 	}
 
 	private TunnelOptions validateOptions() {
-		if (offer && answer)
+		if (offer == answer)
 			throw CliException.usage("Choose either --offer or --answer.", null);
 
 		if (answer) {
@@ -153,50 +158,134 @@ public class TunnelCommand extends DirectorCommand {
 				throw CliException.usage("--peer is for offer mode.", "Use --answer --allow-peer <device-id>.");
 			if (forward || reverse || bind != null || target != null)
 				throw CliException.usage("--forward, --reverse, --bind and --target are offer options.", null);
-			Id allowed = parsePeer(allowPeer, "--allow-peer");
-			TunnelPolicy.Builder policy = TunnelPolicy.builder();
-			for (String endpoint : allowForward)
-				policy.allowForward(allowed, parseEndpoint(endpoint, false, "--allow-forward"));
-			for (String endpoint : allowReverse)
-				policy.allowReverse(allowed, parseEndpoint(endpoint, true, "--allow-reverse"));
-			boolean preset = !allowForward.isEmpty() || !allowReverse.isEmpty();
-			if (!preset && (output().isJson() || !terminal().isInteractive()))
-				throw CliException.usage("Interactive tunnel authorization requires a terminal.",
-						"Supply --allow-forward or --allow-reverse for a non-interactive or JSON run.");
-			return new TunnelOptions(allowed, null, null, null, preset ? policy.build() : null);
+			return resolveAnswer(context().settings());
 		}
 
 		if (allowPeer != null)
 			throw CliException.usage("--allow-peer requires --answer.", null);
 		if (!allowForward.isEmpty() || !allowReverse.isEmpty())
 			throw CliException.usage("--allow-forward and --allow-reverse require --answer.", null);
-		Id remote = parsePeer(peer, "--peer");
-		if (forward == reverse)
+		if (forward && reverse)
 			throw CliException.usage("Choose exactly one of --forward and --reverse.", null);
-		if (reverse && target == null)
-			throw CliException.usage("A reverse offer requires --target <host:port>.", null);
-		TunnelEndpoint bindEndpoint = bind == null ? (forward ? TunnelEndpoint.ephemeralLocalhost() : null)
-				: parseEndpoint(bind, true, "--bind");
-		TunnelEndpoint targetEndpoint = target == null ? null : parseEndpoint(target, false, "--target");
-		return new TunnelOptions(remote, forward ? TunnelMode.FORWARD : TunnelMode.REVERSE, bindEndpoint, targetEndpoint, null);
+		return resolveOffer(context().settings());
+	}
+
+	private TunnelOptions resolveOffer(Settings settings) {
+		Id remote = resolvePeer(settings, ConfigFile.TUNNEL_PEER, peer, "--peer");
+		String selected = forward ? "forward" : reverse ? "reverse" : null;
+		Setting savedDirection = settings.commandPreset(ConfigFile.TUNNEL_DIRECTION, null, null);
+		TunnelMode mode;
+		if (selected != null) {
+			mode = forward ? TunnelMode.FORWARD : TunnelMode.REVERSE;
+		} else if (savedDirection != null) {
+			mode = parseDirection(savedDirection.value(), savedDirection.origin(), ExitCode.CONFIG);
+		} else {
+			throw CliException.usage("Choose exactly one of --forward and --reverse.",
+					"You can also set tunnel.offer.direction in the configuration.");
+		}
+
+		// A direction change moves each endpoint to the other device.
+		boolean inherit = selected == null || savedDirection == null || selected.equalsIgnoreCase(savedDirection.value());
+		Setting bindSetting = inherit || bind != null ? settings.commandPreset(ConfigFile.TUNNEL_BIND, bind, "--bind") : null;
+		Setting targetSetting = inherit || target != null ? settings.commandPreset(ConfigFile.TUNNEL_TARGET, target, "--target") : null;
+		if (mode == TunnelMode.REVERSE && targetSetting == null)
+			throw CliException.usage("A reverse offer requires --target <host:port>.", inherit
+					? "You can also set tunnel.offer.target in the configuration." : null);
+		TunnelEndpoint bindEndpoint = bindSetting == null && mode == TunnelMode.FORWARD
+				? TunnelEndpoint.ephemeralLocalhost() : resolveEndpoint(bindSetting, true);
+		return new TunnelOptions(remote, mode, bindEndpoint, resolveEndpoint(targetSetting, false), null);
+	}
+
+	private TunnelOptions resolveAnswer(Settings settings) {
+		Id allowed = resolvePeer(settings, ConfigFile.TUNNEL_ALLOW_PEER, allowPeer, "--allow-peer");
+		boolean inherit = allowPeer == null || samePeer(allowed, settings.commandPreset(ConfigFile.TUNNEL_ALLOW_PEER, null, null));
+		List<TunnelEndpoint> targets = resolveEndpoints(
+				settings.commandList(ConfigFile.TUNNEL_ALLOW_FORWARD, allowForward, "--allow-forward"), false, inherit);
+		List<TunnelEndpoint> binds = resolveEndpoints(
+				settings.commandList(ConfigFile.TUNNEL_ALLOW_REVERSE, allowReverse, "--allow-reverse"), true, inherit);
+		if (targets.isEmpty() && binds.isEmpty()) {
+			if (output().isJson() || !terminal().isInteractive())
+				throw CliException.usage("Interactive tunnel authorization requires a terminal.",
+						"Supply --allow-forward or --allow-reverse, or configure rules for the allowed peer.");
+			return new TunnelOptions(allowed, null, null, null, null);
+		}
+		TunnelPolicy.Builder policy = TunnelPolicy.builder();
+		for (TunnelEndpoint endpoint : targets)
+			policy.allowForward(allowed, endpoint);
+		for (TunnelEndpoint endpoint : binds)
+			policy.allowReverse(allowed, endpoint);
+		return new TunnelOptions(allowed, null, null, null, policy.build());
+	}
+
+	private static boolean samePeer(Id peer, Setting saved) {
+		try {
+			return saved != null && peer.equals(Id.of(saved.value()));
+		} catch (IllegalArgumentException ignored) {
+			// An explicit peer can replace an invalid preset, without taking its rules.
+			return false;
+		}
+	}
+
+	private static Id resolvePeer(Settings settings, String path, String value, String flag) {
+		Setting setting = settings.commandPreset(path, value, flag);
+		if (setting == null)
+			throw CliException.usage(flag + " <device-id> is required.", "Set " + path + " or use boson-cli dht id on the other device.");
+		return parsePeer(setting.value(), setting.origin(), settingExitCode(setting.source()));
+	}
+
+	private static TunnelEndpoint resolveEndpoint(Setting setting, boolean bind) {
+		return setting == null ? null : parseEndpoint(setting.value(), bind, setting.origin(), settingExitCode(setting.source()));
+	}
+
+	private static List<TunnelEndpoint> resolveEndpoints(ListSetting setting, boolean bind, boolean inherit) {
+		if (setting == null || (!inherit && setting.source() == Source.FILE))
+			return List.of();
+		return setting.values().stream()
+				.map(value -> parseEndpoint(value, bind, setting.origin(), settingExitCode(setting.source())))
+				.toList();
+	}
+
+	private static int settingExitCode(Source source) {
+		return source == Source.FILE ? ExitCode.CONFIG : ExitCode.USAGE;
 	}
 
 	private record TunnelOptions(Id remotePeer, TunnelMode mode, TunnelEndpoint bind, TunnelEndpoint target,
 			TunnelPolicy policy) {
 	}
 
-	private static Id parsePeer(String value, String option) {
-		if (value == null)
-			throw CliException.usage(option + " <device-id> is required.", "Use boson-cli dht id on the other device.");
+	/** Validates a tunnel preset entered with {@code config set} and returns its canonical value. */
+	public static String normalizePreset(String path, String value) {
+		return switch (path) {
+			case ConfigFile.TUNNEL_PEER, ConfigFile.TUNNEL_ALLOW_PEER ->
+					parsePeer(value, path, ExitCode.USAGE).toBase58String();
+			case ConfigFile.TUNNEL_DIRECTION -> modeText(parseDirection(value, path, ExitCode.USAGE));
+			case ConfigFile.TUNNEL_BIND, ConfigFile.TUNNEL_ALLOW_REVERSE ->
+					parseEndpoint(value, true, path, ExitCode.USAGE).toString();
+			case ConfigFile.TUNNEL_TARGET, ConfigFile.TUNNEL_ALLOW_FORWARD ->
+					parseEndpoint(value, false, path, ExitCode.USAGE).toString();
+			default -> throw new IllegalArgumentException("Unknown tunnel preset " + path);
+		};
+	}
+
+	private static Id parsePeer(String value, String origin, int exitCode) {
 		try {
 			return Id.of(value);
 		} catch (IllegalArgumentException e) {
-			throw CliException.usage(option + " needs a valid Boson device ID.", "Use boson-cli dht id on the other device.");
+			throw new CliException(exitCode, origin + " needs a valid Boson device ID.",
+					"Use boson-cli dht id on the other device.");
 		}
 	}
 
-	static TunnelEndpoint parseEndpoint(String value, boolean bind, String option) {
-		Matcher match = ENDPOINT.matcher(value);
+	private static TunnelMode parseDirection(String value, String origin, int exitCode) {
+		return switch (value.toLowerCase(Locale.ROOT)) {
+			case "forward" -> TunnelMode.FORWARD;
+			case "reverse" -> TunnelMode.REVERSE;
+			default -> throw new CliException(exitCode, "Invalid direction for " + origin + ".", "Use forward or reverse.");
+		};
+	}
+
+	private static TunnelEndpoint parseEndpoint(String value, boolean bind, String origin, int exitCode) {
+		Matcher match = ENDPOINT.matcher(value.strip());
 		if (match.matches()) {
 			String host = match.group(1);
 			String ipv6 = match.group(2);
@@ -205,11 +294,11 @@ public class TunnelCommand extends DirectorCommand {
 				try {
 					return TunnelEndpoint.of(host != null ? host : ipv6, port);
 				} catch (IllegalArgumentException e) {
-					throw CliException.usage("Invalid endpoint for " + option + ". " + e.getMessage(), null);
+					throw new CliException(exitCode, "Invalid endpoint for " + origin + ". " + e.getMessage());
 				}
 			}
 		}
-		throw CliException.usage("Invalid endpoint for " + option + ".",
+		throw new CliException(exitCode, "Invalid endpoint for " + origin + ".",
 				"Use host:port or [IPv6]:port. The port must be " + (bind ? "0 to 65535." : "1 to 65535."));
 	}
 
@@ -498,7 +587,7 @@ public class TunnelCommand extends DirectorCommand {
 			TunnelEndpoint requested = request.getRequestedEndpoint();
 			TunnelEndpoint endpoint;
 			if (requested != null) {
-				endpoint = parseEndpoint(requested.toString(), bind, "the requested endpoint");
+				endpoint = parseEndpoint(requested.toString(), bind, "the requested endpoint", ExitCode.USAGE);
 			} else if (bind) {
 				endpoint = TunnelEndpoint.ephemeralLocalhost();
 			} else {
@@ -514,7 +603,7 @@ public class TunnelCommand extends DirectorCommand {
 					decision.complete(TunnelDecision.reject());
 					return;
 				}
-				endpoint = parseEndpoint(target, false, "the target");
+				endpoint = parseEndpoint(target, false, "the target", ExitCode.USAGE);
 			}
 			if (decision.isDone())
 				return;

@@ -142,9 +142,9 @@ public class BosonDirectorCliTests {
 	@Test
 	void theClientSettingsAreNotTheAdminToolsOwn(@TempDir Path dir) throws Exception {
 		CliRunner cli = new CliRunner(BosonDirectorCli::new, dir);
-		Result set = cli.run("config", "set", "proxyUpstream", "localhost:8080");
+		Result set = cli.run("config", "set", "proxy.upstream", "localhost:8080");
 		assertEquals(2, set.exitCode(), set::toString);
-		assertTrue(set.err().contains("Unknown setting 'proxyUpstream'"), set::toString);
+		assertTrue(set.err().contains("Unknown setting 'proxy.upstream'"), set::toString);
 
 		Path config = dir.resolve("boson").resolve("director-cli.yaml");
 		Files.createDirectories(config.getParent());
@@ -152,6 +152,11 @@ public class BosonDirectorCliTests {
 		Result read = cli.run("node", "id");
 		assertEquals(3, read.exitCode(), read::toString);
 		assertTrue(read.err().contains("Unknown setting 'deviceIdentity'"), read::toString);
+
+		Files.writeString(config, "tunnel:\n  offer:\n    direction: forward\n");
+		Result tunnel = cli.run("config", "show");
+		assertEquals(3, tunnel.exitCode(), tunnel::toString);
+		assertTrue(tunnel.err().contains("Unknown setting 'tunnel'"), tunnel::toString);
 
 		Result option = cli.run("--device-identity", "x", "node", "id");
 		assertEquals(2, option.exitCode(), option::toString);

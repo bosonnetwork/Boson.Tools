@@ -63,7 +63,7 @@ sudo -H boson-director-cli user list
 
 ## Configuration
 
-Both tools read the same YAML format, one setting per line:
+Both tools read global settings from the top level of a YAML file.
 
 ```yaml
 url: https://node.example.com:9000   # the Director
@@ -73,15 +73,27 @@ identity: user.identity              # optional: the identity file, relative to 
 privateKey: 3Jx...                   # optional: the key itself, instead of an identity file
 ```
 
-`boson-cli` takes a few settings more:
+`boson-cli` also takes device settings and command defaults grouped by command name.
 
 ```yaml
 deviceIdentity: device.identity      # optional: this machine's device key, relative to this file
 devicePrivateKey: 3Jx...             # optional: the key itself, instead of a device identity file
 userId: 5vVHp...                     # optional: the user a device acts for, without the user key here
-proxyUpstream: localhost:8080        # optional: what 'proxy start' exposes, [scheme://]host:port
-proxyNameAccess: false               # optional: ask for an https name as well
-proxyAnnounce: false                 # optional: announce the proxy's address on the DHT
+proxy:
+  upstream: 'localhost:8080'         # optional: what 'proxy start' exposes, [scheme://]host:port
+  name-access: false                 # optional: ask for an https name as well
+  announce: false                    # optional: announce the proxy's address on the DHT
+tunnel:
+  offer:
+    peer: '<answerer-device-id>'
+    direction: forward
+    bind: '127.0.0.1:9001'
+  answer:
+    allow-peer: '<offerer-device-id>'
+    allow-forward:
+      - '127.0.0.1:8080'
+    allow-reverse:
+      - '127.0.0.1:0'
 ```
 
 | | `boson-cli` | `boson-director-cli` |
@@ -105,7 +117,9 @@ Each setting comes from the first place that has it:
 | `deviceIdentity` | `-d`, `--device-identity` | `BOSON_DEVICE_IDENTITY` |
 | `devicePrivateKey` | - | `BOSON_DEVICE_PRIVATE_KEY` |
 | `userId` | - | `BOSON_USER_ID` |
-| `proxyUpstream`, `proxyNameAccess`, `proxyAnnounce` | `proxy start --upstream`, `--[no-]name-access`, `--[no-]announce` | - |
+| `proxy.upstream`, `proxy.name-access`, `proxy.announce` | `proxy start --upstream`, `--[no-]name-access`, `--[no-]announce` | - |
+| `tunnel.offer.peer`, `.direction`, `.bind`, `.target` | `tunnel --offer --peer`, `--forward` or `--reverse`, `--bind`, `--target` | - |
+| `tunnel.answer.allow-peer`, `.allow-forward`, `.allow-reverse` | `tunnel --answer --allow-peer`, `--allow-forward`, `--allow-reverse` | - |
 
 then the configuration file, then the default. `config show` shows the settings in effect and where
 each comes from.
@@ -113,10 +127,15 @@ each comes from.
 There are no settings for the services: the Director's node status names each service's peer id and
 endpoint, and the tool uses what it reports.
 
-`config init` and `config set` write the file; they keep its comments, never replace an existing file
-with `init`, and refuse to take a private key on the command line, where the shell would keep it in its
-history. An identity file holds a Base58 64-byte private key on one line; the tools create identity
-files readable by their owner only, never overwrite one, and warn when one is readable by others.
+`config init` creates a file with commented examples and refuses to replace an existing file.
+`config set` and `config unset` take the paths
+printed by `config show`. Use dots for nested fields, as in `config set proxy.upstream localhost:8080`.
+Supply one argument per endpoint to replace a saved list, as in
+`config set tunnel.answer.allow-forward 127.0.0.1:8080 '[::1]:8080'`. The editor preserves surrounding
+comments and other settings. The CLI refuses private keys on the command line, where the shell would
+keep them in its history. An identity file holds a Base58 64-byte private key on one line. The tools
+create identity files readable by their owner only, refuse to overwrite them, and warn when one is
+readable by others.
 
 ## Commands
 
@@ -134,7 +153,7 @@ dht id | find node | find value | find peer | store | announce
 dht value list | show | remove
 dht peer list | show | remove
 proxy start
-tunnel [--offer | --answer]
+tunnel (--offer | --answer)
 node id | status
 config init | show | set | unset
 identity create | import | show
@@ -165,16 +184,18 @@ The answering device starts first.
 boson-cli tunnel --answer --allow-peer "$OFFERER_ID" --allow-forward 127.0.0.1:8080
 
 # Offerer opens local loopback port 9001 to the allowed service
-boson-cli tunnel --peer "$ANSWERER_ID" --forward --bind 127.0.0.1:9001
+boson-cli tunnel --offer --peer "$ANSWERER_ID" --forward --bind 127.0.0.1:9001
 ```
 
-Offer mode is the default. A `--reverse` offer requires a local `--target` and asks the answering
+Select `--offer` or `--answer` on each run. With saved defaults, these are the only flags you need.
+A `--reverse` offer requires a local target and asks the answering
 device to listen. `--bind` selects the listener address on the listening side. Use port `0` to
 request an ephemeral port. The command prints the actual bound endpoint when the tunnel connects.
 
 The answerer can repeat `--allow-forward` and `--allow-reverse` to allow exact endpoints. An offer
-that omits a remote endpoint uses the first rule for its direction. With no endpoint rules, the
-answerer prompts for each request from `--allow-peer`. Provide preset endpoint rules in scripts and
+that omits a remote endpoint uses the first rule for its direction. CLI endpoint rules replace the
+saved list for that direction. Saved rules apply to the configured `allow-peer`. With no endpoint rules,
+the answerer prompts for each request from the allowed peer. Provide preset endpoint rules in scripts and
 with `--json`, which emits one `waiting`, `connected`, or `closed` event per line. Stop either side
 with Ctrl+C. Use separate device identities for processes that need concurrent Gateway subscriptions.
 
