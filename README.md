@@ -4,13 +4,13 @@ Command line tools for [Boson](https://github.com/bosonnetwork):
 
 | Tool | For |
 |---|---|
-| `boson-cli` | Users and developers: register with a super node, manage your profile, passphrase and devices, use the node's services - objects, the DHT, the proxy - and work with Boson keys offline |
+| `boson-cli` | Users and developers: register with a super node, manage your profile, passphrase and devices, use the node's services - objects, the DHT, the proxy, TURN - open peer-to-peer TCP tunnels, and work with Boson keys offline |
 | `boson-director-cli` | Operators: administer a super node through its Director's admin API - users, devices, plans and features, subscriptions, the blacklist and federation |
 | `boson-node` | Node operators and developers: run a DHT node, write and check its configuration, and explore the network from an interactive shell |
 
 They hold no protocol code of their own: the first two are built on the clients in
-`boson-director-client` - and `boson-cli` also on `boson-ion-store-client`, `boson-higgs` and
-`boson-active-proxy-client` - and `boson-node` on `boson-dht`. What they share - the root command wiring,
+`boson-director-client` - and `boson-cli` also on `boson-ion-store-client`, `boson-higgs`,
+`boson-active-proxy-client` and `boson-datachannel` - and `boson-node` on `boson-dht`. What they share - the root command wiring,
 output, terminal, exit codes and error reporting - is in `boson-cli-common`, so every tool takes the
 same global options and reports failures the same way.
 
@@ -201,8 +201,8 @@ with Ctrl+C. Use separate device identities for processes that need concurrent G
 
 Each side uses its own super node's TURN service when available. If TURN is absent, the command
 warns and tries host candidates. Platform packages include the BosonIce and BosonQuiche libraries.
-For a portable installation, supply matching libraries through the JVM properties
-`boson.ice.library` and `boson.quiche.library` in `JAVA_OPTS`.
+For a portable installation, supply matching libraries through `-Dboson.ice.library=<path>` and
+`-Dboson.quiche.library=<path>` in `JAVA_OPTS`.
 
 `boson-director-cli`:
 

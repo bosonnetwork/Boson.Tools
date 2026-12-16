@@ -202,6 +202,14 @@ public class BosonCliServiceTests {
 		assertEquals(List.of("127.0.0.1:8080", "[::1]:8080"),
 				((Map<?, ?>) show.json().get("tunnel.answer.allow-forward")).get("value"));
 		assertTrue(Files.readString(config).contains("    allow-forward:"));
+		Result showHuman = cli.run("config", "show");
+		assertEquals(0, showHuman.exitCode(), showHuman::toString);
+		assertTrue(showHuman.out().contains("127.0.0.1:8080, [::1]:8080"), showHuman::toString);
+		assertFalse(showHuman.out().contains("[[::1]:8080]"), showHuman::toString);
+
+		Result absent = cli.run("config", "unset", "tunnel.offer.target");
+		assertEquals(0, absent.exitCode(), absent::toString);
+		assertTrue(absent.out().contains("is not set in"), absent::toString);
 
 		Files.writeString(config, """
 				# keep this header
@@ -209,6 +217,7 @@ public class BosonCliServiceTests {
 				  answer:
 				    allow-forward:
 				    - '127.0.0.1:8080'
+				    -
 				    # keep with reverse
 				    allow-reverse: ['127.0.0.1:0']
 				  offer:
@@ -220,11 +229,28 @@ public class BosonCliServiceTests {
 		assertTrue(changed.contains("    # keep with reverse\n    allow-reverse: ['127.0.0.1:0']"), changed);
 		assertTrue(changed.contains("    direction: forward # keep this too"), changed);
 		assertFalse(changed.contains("127.0.0.1:8080"), changed);
+		Result showAfterReplace = cli.run("--json", "config", "show");
+		assertEquals(0, showAfterReplace.exitCode(), showAfterReplace::toString);
+		assertEquals(List.of("[::1]:8081"),
+				((Map<?, ?>) showAfterReplace.json().get("tunnel.answer.allow-forward")).get("value"));
 
 		assertEquals(0, cli.run("config", "unset", "tunnel.answer.allow-forward").exitCode());
 		assertEquals(0, cli.run("config", "unset", "tunnel.answer.allow-reverse").exitCode());
 		assertEquals(0, cli.run("config", "show").exitCode());
 		assertEquals(0, cli.run("config", "set", "tunnel.answer.allow-reverse", "127.0.0.1:0").exitCode());
+		assertEquals(0, cli.run("config", "show").exitCode());
+	}
+
+	@Test
+	void appendsNewSectionsAtEndOfInitializedConfig(@TempDir Path dir) throws Exception {
+		CliRunner cli = user(dir);
+		Path config = clientDir(dir).resolve("boson.yaml");
+		Result set = cli.run("config", "set", "proxy.upstream", "localhost:8080");
+		assertEquals(0, set.exitCode(), set::toString);
+		String content = Files.readString(config);
+		int nodeIdComment = content.indexOf("# The super node's id.");
+		int proxySection = content.indexOf("\nproxy:\n  upstream: localhost:8080");
+		assertTrue(nodeIdComment > 0 && proxySection > nodeIdComment, content);
 		assertEquals(0, cli.run("config", "show").exitCode());
 	}
 
@@ -260,11 +286,20 @@ public class BosonCliServiceTests {
 		CliRunner cli = new CliRunner(BosonCli::new, dir);
 		Path config = clientDir(dir).resolve("boson.yaml");
 		Files.createDirectories(config.getParent());
-		for (String oldKey : List.of("proxyUpstream", "proxyNameAccess", "proxyAnnounce")) {
-			Files.writeString(config, oldKey + ": true\n");
+		Map<String, String> renamed = Map.of(
+				"proxyUpstream", "proxy.upstream",
+				"proxyNameAccess", "proxy.name-access",
+				"proxyAnnounce", "proxy.announce");
+		for (var entry : renamed.entrySet()) {
+			Files.writeString(config, entry.getKey() + ": true\n");
 			Result show = cli.run("config", "show");
 			assertEquals(3, show.exitCode(), show::toString);
-			assertTrue(show.err().contains("Unknown setting '" + oldKey + "'"), show::toString);
+			assertTrue(show.err().contains("Unknown setting '" + entry.getKey() + "'"), show::toString);
+			assertTrue(show.err().contains(entry.getValue()), show::toString);
+
+			Result set = cli.run("config", "set", entry.getKey(), "true");
+			assertEquals(2, set.exitCode(), set::toString);
+			assertTrue(set.err().contains(entry.getValue()), set::toString);
 		}
 	}
 
@@ -285,7 +320,8 @@ public class BosonCliServiceTests {
 	void aMissingDeviceIsExplained(@TempDir Path dir) {
 		CliRunner cli = user(dir);
 		for (String[] command : List.of(new String[] { "ionstore", "list" }, new String[] { "dht", "value", "list" },
-				new String[] { "proxy", "start", "--upstream", "localhost:8080" })) {
+				new String[] { "proxy", "start", "--upstream", "localhost:8080" },
+				new String[] { "tunnel", "--offer", "--peer", Id.random().toBase58String(), "--forward" })) {
 			Result result = cli.run(command);
 			assertEquals(3, result.exitCode(), () -> String.join(" ", command) + ": " + result);
 			assertTrue(result.err().contains("No device is configured"), result::toString);

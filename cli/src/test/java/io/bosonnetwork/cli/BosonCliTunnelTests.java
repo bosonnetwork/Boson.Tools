@@ -179,6 +179,7 @@ class BosonCliTunnelTests {
 					assertEquals(6, duplicate.exitCode(), duplicate::toString);
 					try (RunningCommand rejected = new RunningCommand(offeringDir, "tunnel", "--offer", "--target", LOOPBACK + ":1")) {
 						assertEquals(5, rejected.exited.get(8, TimeUnit.SECONDS), rejected.err::toString);
+						rejected.expectedExitCode = 5;
 					}
 				}
 
@@ -197,6 +198,48 @@ class BosonCliTunnelTests {
 				}
 				answer.event("closed");
 			}
+			assertFalse(Files.exists(offeringDir.resolve("state/boson/client/tunnel-" + offerer + ".lock")));
+			assertFalse(Files.exists(answeringDir.resolve("state/boson/client/tunnel-" + answerer + ".lock")));
+		}
+	}
+
+	@Test
+	void offererExitsCleanlyWhenAnswererClosesAndHumanWaitingShowsActivePolicy(@TempDir Path dir) throws Exception {
+		try (Gateway gateway = new Gateway(false)) {
+			Path offeringDir = dir.resolve("offer");
+			Path answeringDir = dir.resolve("answer");
+			Id offerer = configure(offeringDir, gateway.director);
+			Id answerer = configure(answeringDir, gateway.director);
+			int echoPort = gateway.echo.actualPort();
+			String allowedEndpoint = LOOPBACK + ":" + echoPort;
+
+			try (RunningCommand offer = new RunningCommand(offeringDir, "--json", "tunnel", "--offer",
+					"--peer", answerer.toString(), "--forward")) {
+				try (RunningCommand answer = new RunningCommand(answeringDir, "tunnel", "--answer",
+						"--allow-peer", offerer.toString(), "--allow-forward", allowedEndpoint)) {
+					String waitingLine = answer.line();
+					assertTrue(waitingLine.contains("allow-forward: " + allowedEndpoint), waitingLine);
+					offer.event("connected");
+				}
+				offer.event("closed");
+				assertEquals(0, offer.exited.get(10, TimeUnit.SECONDS), offer.err::toString);
+			}
+		}
+	}
+
+	@Test
+	void rejectsSelfPeerAndTranslatesGatewaySubscriptionAuthFailure(@TempDir Path dir) throws Exception {
+		try (Gateway gateway = new Gateway(false)) {
+			Id device = configure(dir, gateway.director);
+			assertUsage(cli(dir), "Choose another device as the tunnel peer.",
+					"tunnel", "--offer", "--peer", device.toString(), "--forward");
+			assertUsage(cli(dir), "Choose another device as the tunnel peer.",
+					"tunnel", "--answer", "--allow-peer", device.toString(), "--allow-forward", "127.0.0.1:8080");
+
+			gateway.rejectSubscriptions = true;
+			var result = cli(dir).run("tunnel", "--offer", "--peer", deviceId().toString(), "--forward");
+			assertEquals(5, result.exitCode(), result::toString);
+			assertTrue(result.err().contains("web gateway did not accept this device"), result::toString);
 		}
 	}
 
@@ -262,6 +305,7 @@ class BosonCliTunnelTests {
 
 	private static final class RunningCommand implements AutoCloseable {
 		final StringWriter err = new StringWriter();
+		int expectedExitCode;
 		private final BlockingQueue<String> lines = new LinkedBlockingQueue<>();
 		private final CompletableFuture<Integer> exited = new CompletableFuture<>();
 		private final Thread thread;
@@ -286,9 +330,16 @@ class BosonCliTunnelTests {
 			thread.start();
 		}
 
+		String line() throws InterruptedException {
+			String line = lines.poll(15, TimeUnit.SECONDS);
+			assertNotNull(line, () -> "Missing CLI output line. CLI stderr: " + err);
+			return line;
+		}
+
 		JsonObject event(String name) throws InterruptedException {
 			String line = lines.poll(15, TimeUnit.SECONDS);
 			assertNotNull(line, () -> "Missing " + name + " event. CLI stderr: " + err);
+			assertTrue(line.startsWith("{\"event\":\"" + name + "\""), () -> "Expected event key first: " + line);
 			JsonObject event = new JsonObject(line);
 			assertEquals(name, event.getString("event"));
 			return event;
@@ -296,8 +347,10 @@ class BosonCliTunnelTests {
 
 		@Override
 		public void close() throws Exception {
-			thread.interrupt();
-			exited.get(25, TimeUnit.SECONDS);
+			if (!exited.isDone())
+				thread.interrupt();
+			int code = exited.get(25, TimeUnit.SECONDS);
+			assertEquals(expectedExitCode, code, () -> "Unexpected tunnel exit code. CLI stderr: " + err);
 		}
 	}
 
@@ -307,6 +360,7 @@ class BosonCliTunnelTests {
 		final NetServer echo;
 		final Id turnId = deviceId();
 		final BlockingQueue<SignedCwt> turnRequests = new LinkedBlockingQueue<>();
+		volatile boolean rejectSubscriptions;
 
 		private final Vertx vertx = Vertx.vertx();
 		private final Id nodeId = Id.random();
@@ -361,6 +415,10 @@ class BosonCliTunnelTests {
 				else
 					json(response, 200, Json.toString(value));
 			} else if (path.equals(DHT + "subscriptions") && method == HttpMethod.POST) {
+				if (rejectSubscriptions) {
+					response.setStatusCode(401).end("Unauthorized");
+					return;
+				}
 				DeviceSubscription device = device(request);
 				request.body().onSuccess(body -> {
 					JsonArray accepted = new JsonArray();

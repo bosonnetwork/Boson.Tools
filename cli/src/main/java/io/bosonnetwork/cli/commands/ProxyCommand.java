@@ -181,9 +181,9 @@ public class ProxyCommand extends CliGroup {
 			String service = upstreamSetting.value();
 
 			boolean name = nameAccess != null ? nameAccess :
-					Boolean.TRUE.equals(Settings.flag(settings.commandPreset(ConfigFile.PROXY_NAME_ACCESS, null, null)));
+					Boolean.TRUE.equals(Settings.flag(settings.commandPreset(ConfigFile.PROXY_NAME_ACCESS)));
 			boolean publish = announce != null ? announce :
-					Boolean.TRUE.equals(Settings.flag(settings.commandPreset(ConfigFile.PROXY_ANNOUNCE, null, null)));
+					Boolean.TRUE.equals(Settings.flag(settings.commandPreset(ConfigFile.PROXY_ANNOUNCE)));
 
 			Configuration.Builder builder = Configuration.builder();
 			try {
