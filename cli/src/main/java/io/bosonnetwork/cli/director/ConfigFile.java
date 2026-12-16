@@ -103,9 +103,17 @@ public final class ConfigFile {
 	public static final List<String> ALL_KEYS = CLIENT_KEYS;
 	/** The settings holding a private key, which the command line never takes. */
 	public static final List<String> SECRET_KEYS = List.of(PRIVATE_KEY, DEVICE_PRIVATE_KEY);
+	private static final Map<String, String> RENAMED_KEYS = Map.of(
+			"proxyUpstream", PROXY_UPSTREAM,
+			"proxyNameAccess", PROXY_NAME_ACCESS,
+			"proxyAnnounce", PROXY_ANNOUNCE);
 
 	static boolean isList(String path) {
 		return TUNNEL_ALLOW_FORWARD.equals(path) || TUNNEL_ALLOW_REVERSE.equals(path);
+	}
+
+	static String renamedKey(String key) {
+		return RENAMED_KEYS.get(key);
 	}
 
 	// A value that YAML reads as the same string without quotes: no leading indicator character, no
@@ -179,9 +187,14 @@ public final class ConfigFile {
 					throw wrongType(path, key, "a mapping");
 				continue;
 			}
-			if (!keys.contains(key))
+			if (!keys.contains(key)) {
+				String renamed = renamedKey(key);
+				if (renamed != null && keys.contains(renamed))
+					throw CliException.config("Unknown setting '" + key + "' in " + path + ".",
+							"Move this setting under 'proxy:' (path '" + renamed + "').");
 				throw CliException.config("Unknown setting '" + key + "' in " + path + ".",
 						"The settings are: " + String.join(", ", keys) + ".");
+			}
 			if (value.isNull())
 				continue;
 			if (isList(key)) {

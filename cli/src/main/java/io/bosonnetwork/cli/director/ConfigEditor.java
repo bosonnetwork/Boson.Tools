@@ -64,7 +64,7 @@ final class ConfigEditor {
 
 		editableMapping(mapping);
 		int indent = parent == null ? 0 : parent.indent() + 2;
-		int line = parent == null ? mapping.insertionLine() : parent.lastLine() + 1;
+		int line = parent == null ? rootInsertionLine(mapping) : parent.lastLine() + 1;
 		Entry existing = mapping.fields().get(parts[depth]);
 		if (existing != null) {
 			editableEntry(existing);
@@ -77,6 +77,8 @@ final class ConfigEditor {
 				throw cannotEdit("Use a separate line for each key in the mapping being edited.");
 			indent = first.indent();
 		}
+		if (parent == null && existing == null && line > 0 && line == lines.size() && !lines.get(line - 1).isBlank())
+			lines.add(line++, "");
 		for (; depth < parts.length - 1; depth++, indent += 2)
 			lines.add(line++, " ".repeat(indent) + parts[depth] + ":");
 		String prefix = " ".repeat(indent);
@@ -140,8 +142,16 @@ final class ConfigEditor {
 				lastLine = entry.lastLine();
 			}
 		} else if (token == JsonToken.START_ARRAY) {
-			while (parser.nextToken() != JsonToken.END_ARRAY)
-				lastLine = readNode(parser).lastLine();
+			while (parser.nextToken() != JsonToken.END_ARRAY) {
+				JsonLocation itemStart = parser.currentTokenLocation();
+				Node item = readNode(parser);
+				int itemLastLine = item.lastLine();
+				if (parser.currentToken() == JsonToken.VALUE_NULL
+						&& itemStart.getCharOffset() == parser.currentLocation().getCharOffset()
+						&& itemStart.getColumnNr() > 1)
+					itemLastLine = Math.max(itemLastLine, itemStart.getLineNr() - 1);
+				lastLine = Math.max(lastLine, itemLastLine);
+			}
 		}
 		// Flow collections have a real closing token. Block collections end just before the next key.
 		if (token.isStructStart() && parser.currentTokenLocation().getCharOffset() != parser.currentLocation().getCharOffset())
@@ -153,6 +163,15 @@ final class ConfigEditor {
 		if (start.getCharOffset() == end.getCharOffset())
 			return start.getLineNr() - 2;
 		return end.getLineNr() - (end.getColumnNr() == 1 ? 2 : 1);
+	}
+
+	private int rootInsertionLine(Node root) {
+		for (int i = root.lastLine() + 1; i < lines.size(); i++) {
+			String trimmed = lines.get(i).strip();
+			if (!trimmed.isEmpty() && !trimmed.startsWith("#"))
+				return root.lastLine() + 1;
+		}
+		return lines.size();
 	}
 
 	private void editableMapping(Node mapping) {
@@ -180,8 +199,5 @@ final class ConfigEditor {
 	}
 
 	private record Node(Map<String, Entry> fields, int lastLine, boolean editableMapping, boolean decorated) {
-		int insertionLine() {
-			return lastLine + 1;
-		}
 	}
 }

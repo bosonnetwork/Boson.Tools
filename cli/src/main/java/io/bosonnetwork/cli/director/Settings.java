@@ -301,6 +301,11 @@ public final class Settings {
 		}
 	}
 
+	/** Resolves a command's saved scalar preset. */
+	public Setting commandPreset(String key) {
+		return pick(key, null, null, null);
+	}
+
 	/** Resolves a command's scalar option before its saved value. */
 	public Setting commandPreset(String key, String option, String optionName) {
 		if (option != null)
@@ -313,12 +318,17 @@ public final class Settings {
 	public record ListSetting(List<String> values, Source source, String origin) {
 	}
 
+	/** Resolves a command's saved list preset. */
+	public ListSetting commandList(String key) {
+		List<String> values = config.list(key);
+		return values == null ? null : new ListSetting(values, Source.FILE, key + " in " + config.path());
+	}
+
 	/** Resolves a repeatable command option as a whole list. */
 	public ListSetting commandList(String key, List<String> options, String optionName) {
 		if (!options.isEmpty())
 			return new ListSetting(List.copyOf(options), Source.OPTION, optionName);
-		List<String> values = config.list(key);
-		return values == null ? null : new ListSetting(values, Source.FILE, key + " in " + config.path());
+		return commandList(key);
 	}
 
 	/**

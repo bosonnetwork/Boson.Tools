@@ -66,7 +66,7 @@ public class ConfigCommand extends CliGroup {
 			Path path = Settings.configFileLocation(tool(), context().environment(), options);
 			if (Files.exists(path))
 				throw CliException.failed("The configuration file " + path + " already exists; it was not changed.",
-						"Change a setting in it with " + tool().command("config set <key> <value>") + ".");
+						"Change a setting in it with " + tool().command("config set <path> <value>") + ".");
 
 			String url = options.url() != null ? checkValue(tool(), ConfigFile.URL, options.url()) : null;
 			String nodeId = options.nodeId() != null ? checkValue(tool(), ConfigFile.NODE_ID, options.nodeId()) : null;
@@ -111,10 +111,10 @@ public class ConfigCommand extends CliGroup {
 				clientSettings.put(ConfigFile.USER_ID, display(settings.userId()));
 				for (String key : tool().configKeys()) {
 					if (ConfigFile.isList(key)) {
-						ListSetting list = settings.commandList(key, List.of(), null);
+						ListSetting list = settings.commandList(key);
 						clientSettings.put(key, list == null ? null : new DisplaySetting(list.values(), "configuration file"));
 					} else if (key.indexOf('.') >= 0) {
-						clientSettings.put(key, display(settings.commandPreset(key, null, null)));
+						clientSettings.put(key, display(settings.commandPreset(key)));
 					}
 				}
 			}
@@ -146,7 +146,7 @@ public class ConfigCommand extends CliGroup {
 			if (device) {
 				rows.add(deviceIdentity.row("deviceIdentity"));
 				clientSettings.forEach((key, setting) -> rows.add(setting == null
-						? List.of(key, Formats.NONE, Formats.NONE) : List.of(key, setting.value().toString(), setting.from())));
+						? List.of(key, Formats.NONE, Formats.NONE) : List.of(key, formatValue(setting.value()), setting.from())));
 			}
 			output().table(List.of("SETTING", "VALUE", "FROM"), rows);
 
@@ -198,6 +198,12 @@ public class ConfigCommand extends CliGroup {
 
 		private static DisplaySetting display(Setting setting) {
 			return setting == null ? null : new DisplaySetting(setting.value(), from(setting));
+		}
+
+		private static String formatValue(Object value) {
+			if (value instanceof List<?> list)
+				return list.isEmpty() ? "[]" : String.join(", ", list.stream().map(String::valueOf).toList());
+			return value.toString();
 		}
 
 		private record DisplaySetting(Object value, String from) {
@@ -254,7 +260,7 @@ public class ConfigCommand extends CliGroup {
 				return;
 			}
 
-			output().message("Set " + key + " to " + stored + " in " + path + ".");
+			output().message("Set " + key + " to " + (list ? String.join(", ", normalized) : scalar) + " in " + path + ".");
 			if ((key.equals(ConfigFile.IDENTITY) || key.equals(ConfigFile.DEVICE_IDENTITY)) &&
 					!Path.of(scalar).isAbsolute() && !scalar.startsWith("~"))
 				output().message("A relative identity file is relative to the configuration file's directory.");
@@ -301,6 +307,10 @@ public class ConfigCommand extends CliGroup {
 		List<String> keys = tool.configKeys();
 		if (keys.contains(key))
 			return;
+
+		String renamed = ConfigFile.renamedKey(key);
+		if (renamed != null && keys.contains(renamed))
+			throw CliException.usage("Unknown setting '" + key + "'.", "Use '" + renamed + "' instead.");
 
 		for (String known : keys)
 			if (known.equalsIgnoreCase(key))
@@ -372,7 +382,7 @@ public class ConfigCommand extends CliGroup {
 			}
 			default -> {
 				if (key.startsWith("tunnel."))
-					return TunnelCommand.normalizePreset(key, v);
+					return TunnelCommand.normalizePreset(tool, key, v);
 				throw new IllegalStateException("Unchecked setting " + key);
 			}
 		}
